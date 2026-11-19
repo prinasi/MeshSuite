@@ -1,0 +1,11 @@
+# @format
+
+_base_:
+  - ../../base/tandt.yaml
+
+dataset:
+  scene: truck
+  resolution: 1
+
+output:
+  dir: outputs/2dgs-tsdf-mesh/tandt/truck
