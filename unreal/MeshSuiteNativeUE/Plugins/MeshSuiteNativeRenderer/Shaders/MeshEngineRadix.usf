@@ -1,0 +1,25 @@
+#include "/Engine/Public/Platform.ush"
+uint ItemCount;
+uint Phase;
+StructuredBuffer<uint4> Entries;
+Buffer<uint> SortedIndices;
+RWBuffer<uint> Keys;
+RWBuffer<uint> Values;
+RWStructuredBuffer<uint4> SortedEntries;
+
+[numthreads(256,1,1)]
+void Main(uint3 GroupID : SV_GroupID, uint Local : SV_GroupIndex)
+{
+    uint Index=(GroupID.y*65535+GroupID.x)*256+Local;
+    if (Index>=ItemCount) return;
+#if RADIX_PREP_STAGE == 0
+    // The native emission offsets are source-ID ordered. Stable depth sort,
+    // followed by stable tile sort, preserves source-ID tie breaking exactly.
+    Keys[Index]=Entries[Index].y;
+    Values[Index]=Index;
+#elif RADIX_PREP_STAGE == 1
+    Keys[Index]=Entries[SortedIndices[Index]].x;
+#elif RADIX_PREP_STAGE == 2
+    SortedEntries[Index]=Entries[SortedIndices[Index]];
+#endif
+}

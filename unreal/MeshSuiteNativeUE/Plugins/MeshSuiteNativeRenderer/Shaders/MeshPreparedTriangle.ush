@@ -1,0 +1,35 @@
+#pragma once
+
+#if MESH_COMPACT_RECORD
+#define MESH_EDGE_TYPE float3
+#define MESH_SCREEN_TYPE float2
+#define MESH_COLOUR_TYPE float3
+#else
+#define MESH_EDGE_TYPE float4
+#define MESH_SCREEN_TYPE float4
+#define MESH_COLOUR_TYPE float4
+#endif
+
+// Shared by projection, binning and blending. Structured-buffer stride is
+// 128 bytes for the compact record and 192 bytes for the original record.
+struct PreparedTriangle
+{
+#if MESH_COMPACT_RECORD
+    float4 Properties;
+    float4 TileRect;
+#endif
+    MESH_EDGE_TYPE Edge0;
+    MESH_EDGE_TYPE Edge1;
+    MESH_EDGE_TYPE Edge2;
+#if !MESH_COMPACT_RECORD
+    float4 ColourSigma;
+    float4 Properties;
+    float4 TileRect;
+#endif
+    MESH_SCREEN_TYPE Screen0;
+    MESH_SCREEN_TYPE Screen1;
+    MESH_SCREEN_TYPE Screen2;
+    MESH_COLOUR_TYPE Colour0;
+    MESH_COLOUR_TYPE Colour1;
+    MESH_COLOUR_TYPE Colour2;
+};

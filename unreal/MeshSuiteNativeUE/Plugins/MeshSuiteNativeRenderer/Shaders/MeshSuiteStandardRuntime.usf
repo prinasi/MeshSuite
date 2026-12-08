@@ -1,0 +1,58 @@
+// Unity counterparts in MeshSuite at 7e584bffc2baba979bc5354332621836cd7d46f9:
+// Vertex colour: unity/Assets/MeshSuite/Shaders/StandardVertexColorRaw.shader
+// Baked RGBA atlas: unity/Assets/MeshSuite/Shaders/StandardTextureCutoutRaw.shader
+
+#include "/Engine/Public/Platform.ush"
+
+float4 ClipRow0;
+float4 ClipRow1;
+float4 ClipRow2;
+float4 ClipRow3;
+
+struct VertexOutput
+{
+    float4 Position : SV_POSITION;
+    float3 Color : COLOR0;
+};
+
+VertexOutput StandardVS(float3 position : ATTRIBUTE0, float4 rgba : ATTRIBUTE1)
+{
+    float4 world = float4(position, 1);
+    VertexOutput output;
+    output.Position = float4(dot(ClipRow0, world), dot(ClipRow1, world),
+        dot(ClipRow2, world), dot(ClipRow3, world));
+    output.Color = rgba.rgb;
+    return output;
+}
+
+float4 StandardPS(VertexOutput input) : SV_Target0
+{
+    return float4(input.Color, 1);
+}
+
+Texture2D Atlas;
+SamplerState AtlasSampler;
+
+struct BakedVertexOutput
+{
+    float4 Position : SV_POSITION;
+    centroid float2 UV : TEXCOORD0;
+};
+
+BakedVertexOutput BakedVS(float3 position : ATTRIBUTE0, float2 uv : ATTRIBUTE1)
+{
+    float4 world = float4(position, 1);
+    BakedVertexOutput output;
+    output.Position = float4(dot(ClipRow0, world), dot(ClipRow1, world),
+        dot(ClipRow2, world), dot(ClipRow3, world));
+    // The TriAsset UVs use bottom-up V and the uploaded PNG is top-down.
+    output.UV = float2(uv.x, 1 - uv.y);
+    return output;
+}
+
+float4 BakedPS(BakedVertexOutput input) : SV_Target0
+{
+    float4 texel = Atlas.Sample(AtlasSampler, input.UV);
+    clip(texel.a - 0.5);
+    return float4(texel.rgb, 1);
+}

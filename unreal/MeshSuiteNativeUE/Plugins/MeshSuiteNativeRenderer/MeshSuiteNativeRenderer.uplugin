@@ -1,0 +1,11 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1",
+  "FriendlyName": "MeshSuite Native Renderer",
+  "Description": "Triangle Splatting forward rendering with UE compute shaders.",
+  "CanContainContent": false,
+  "Modules": [
+    { "Name": "MeshSuiteNativeRenderer", "Type": "Runtime", "LoadingPhase": "PostConfigInit" }
+  ]
+}

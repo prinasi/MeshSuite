@@ -1,0 +1,295 @@
+// Forward-rendering equations adapted from msbench/vendor/_csrc/triangle_splatting_rasterization/cuda_rasterizer/forward.cu
+// Original CUDA implementation copyright (C) 2023 Inria / GRAPHDECO.
+// Modifications copyright (C) 2024 University of Liege, KAUST and University of Oxford.
+// Original CUDA terms: msbench/vendor/_csrc/triangle_splatting_rasterization/LICENSE_GS.md
+// Modification terms: msbench/vendor/_csrc/triangle_splatting_rasterization/LICENSE.md
+
+#include "/Engine/Public/Platform.ush"
+
+uint TriangleCount;
+uint Width;
+uint Height;
+uint ShDegree;
+uint ShCoefficientCount;
+float3 CameraCenter;
+float4 ViewColumn0;
+float4 ViewColumn1;
+float4 ViewColumn2;
+float4 ProjectionColumn0;
+float4 ProjectionColumn1;
+float4 ProjectionColumn3;
+
+struct PreparedTriangle
+{
+    float4 Edge0;
+    float4 Edge1;
+    float4 Edge2;
+    float4 ColourSigma;
+    float4 Properties;
+    float4 TileRect;
+};
+
+#if PREPROCESS
+#include "/Engine/Private/ComputeShaderUtils.ush"
+
+StructuredBuffer<float> Positions;
+StructuredBuffer<float> OpacityLogits;
+StructuredBuffer<float> SigmaLogits;
+StructuredBuffer<float> ShDC;
+StructuredBuffer<float> ShRest;
+RWStructuredBuffer<PreparedTriangle> PreparedOutput;
+
+float3 ReadPosition(uint index)
+{
+    return float3(Positions[index * 3], Positions[index * 3 + 1], Positions[index * 3 + 2]);
+}
+
+float3 ReadSH(uint primitiveId, uint coefficient)
+{
+    if (coefficient == 0)
+    {
+        uint index = primitiveId * 3;
+        return float3(ShDC[index], ShDC[index + 1], ShDC[index + 2]);
+    }
+    uint index = (primitiveId * (ShCoefficientCount - 1) + coefficient - 1) * 3;
+    return float3(ShRest[index], ShRest[index + 1], ShRest[index + 2]);
+}
+
+float3 EvaluateColour(uint primitiveId, float3 centre)
+{
+    // Native forward.cu passes (glm::vec3)(centre.x, centre.y, centre.z).
+    // The C++ comma expression evaluates to centre.z, then the scalar vec3
+    // constructor replicates it. Preserve that behaviour for CUDA parity.
+    float3 nativeColourPosition = float3(centre.z, centre.z, centre.z);
+    float3 direction = normalize(nativeColourPosition - CameraCenter);
+    float x = direction.x, y = direction.y, z = direction.z;
+    float3 rgb = 0.28209479177387814 * ReadSH(primitiveId, 0);
+    if (ShDegree > 0)
+    {
+        rgb = rgb - 0.4886025119029199 * y * ReadSH(primitiveId, 1)
+                  + 0.4886025119029199 * z * ReadSH(primitiveId, 2)
+                  - 0.4886025119029199 * x * ReadSH(primitiveId, 3);
+    }
+    if (ShDegree > 1)
+    {
+        float xx = x*x, yy = y*y, zz = z*z;
+        rgb += 1.0925484305920792 * x*y * ReadSH(primitiveId, 4)
+             - 1.0925484305920792 * y*z * ReadSH(primitiveId, 5)
+             + 0.31539156525252005 * (2*zz-xx-yy) * ReadSH(primitiveId, 6)
+             - 1.0925484305920792 * x*z * ReadSH(primitiveId, 7)
+             + 0.5462742152960396 * (xx-yy) * ReadSH(primitiveId, 8);
+        if (ShDegree > 2)
+        {
+            rgb += -0.5900435899266435 * y*(3*xx-yy) * ReadSH(primitiveId, 9)
+                   +2.890611442640554 * x*y*z * ReadSH(primitiveId, 10)
+                   -0.4570457994644658 * y*(4*zz-xx-yy) * ReadSH(primitiveId, 11)
+                   +0.3731763325901154 * z*(2*zz-3*xx-3*yy) * ReadSH(primitiveId, 12)
+                   -0.4570457994644658 * x*(4*zz-xx-yy) * ReadSH(primitiveId, 13)
+                   +1.445305721320277 * z*(xx-yy) * ReadSH(primitiveId, 14)
+                   -0.5900435899266435 * x*(xx-3*yy) * ReadSH(primitiveId, 15);
+        }
+    }
+    // The native code clamps only the lower bound at this stage.
+    return max(rgb + 0.5, 0.0);
+}
+
+float2 Project(float3 position)
+{
+    float4 p = float4(position, 1);
+    float reciprocalW = 1.0 / (dot(p, ProjectionColumn3) + 0.0000001);
+    float2 ndc = float2(dot(p, ProjectionColumn0), dot(p, ProjectionColumn1)) * reciprocalW;
+    return ((ndc + 1) * float2(Width, Height) - 1) * 0.5;
+}
+
+void ExtendTileBounds(float2 position, inout uint2 rectMin, inout uint2 rectMax)
+{
+    uint2 grid = uint2((Width + 15) / 16, (Height + 15) / 16);
+    // Native CUDA converts these coordinates with truncation toward zero.
+    uint2 low = uint2(clamp(position / 16.0, 0.0, float2(grid)));
+    uint2 high = uint2(clamp((position + 15.0) / 16.0, 0.0, float2(grid)));
+    rectMin = min(rectMin, low);
+    rectMax = max(rectMax, high);
+}
+
+void ExtendIntersection(float3 current, float3 previous, bool includeEqual,
+                        inout uint2 rectMin, inout uint2 rectMax)
+{
+    float determinant = current.x * previous.y - current.y * previous.x;
+    bool valid = includeEqual ? abs(determinant) >= 0.001 : abs(determinant) > 0.001;
+    if (valid)
+    {
+        float2 intersection = -float2(
+            current.z * previous.y - previous.z * current.y,
+            previous.z * current.x - current.z * previous.x) / determinant;
+        ExtendTileBounds(intersection, rectMin, rectMax);
+    }
+}
+
+float3 MakeEdge(float2 startPosition, float2 endPosition, float2 incenter, out float centreDistance)
+{
+    float2 delta = endPosition - startPosition;
+    float2 edgeNormal = normalize(float2(delta.y, -delta.x));
+    float offset = -dot(edgeNormal, startPosition);
+    centreDistance = dot(edgeNormal, incenter) + offset;
+    if (centreDistance > 0)
+    {
+        edgeNormal = -edgeNormal;
+        offset = -offset;
+        centreDistance = -centreDistance;
+    }
+    return float3(edgeNormal, offset);
+}
+
+[numthreads(64, 1, 1)]
+void PrepareTriangles(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
+{
+    uint primitiveId = GetUnWrappedDispatchThreadId(groupId, threadIndex, 64);
+    if (primitiveId >= TriangleCount) return;
+    // One explicitly laid-out 96-byte record per triangle.
+    PreparedOutput[primitiveId].Properties = 0;
+    float opacity = 1.0 / (1.0 + exp(-OpacityLogits[primitiveId]));
+    if (opacity < 0.01) return;
+    float sigma = 0.01 + exp(SigmaLogits[primitiveId]);
+    float3 corner0 = ReadPosition(primitiveId * 3);
+    float3 corner1 = ReadPosition(primitiveId * 3 + 1);
+    float3 corner2 = ReadPosition(primitiveId * 3 + 2);
+    float3 centre = (corner0 + corner1 + corner2) / 3.0;
+    float3 view = float3(dot(float4(centre, 1), ViewColumn0),
+                        dot(float4(centre, 1), ViewColumn1),
+                        dot(float4(centre, 1), ViewColumn2));
+    // This 0.2 cutoff is hard-coded in native in_frustum_triangle().
+    if (view.z <= 0.2) return;
+    float3 normal = cross(corner1 - corner0, corner2 - corner0);
+    normal = float3(dot(normal, ViewColumn0.xyz),
+                    dot(normal, ViewColumn1.xyz),
+                    dot(normal, ViewColumn2.xyz));
+    normal /= max(length(normal), 0.0001);
+    float cosine = dot(normal, view / max(length(view), 0.0001));
+    if (abs(cosine) < 0.001) return;
+
+    float2 projected0 = Project(corner0);
+    float2 projected1 = Project(corner1);
+    float2 projected2 = Project(corner2);
+    float2 projectedCentre = Project(centre);
+    float distance = max(length(projected0 - projectedCentre),
+        max(length(projected1 - projectedCentre), length(projected2 - projectedCentre)));
+    if (distance > 1600 || distance < 1) return;
+    float a = length(projected1 - projected2);
+    float b = length(projected0 - projected2);
+    float c = length(projected0 - projected1);
+    float2 incenter = (a*projected0 + b*projected1 + c*projected2) / (a+b+c);
+    float distance0, distance1, lastDistance;
+    float3 edge0 = MakeEdge(projected0, projected1, incenter, distance0);
+    float3 edge1 = MakeEdge(projected1, projected2, incenter, distance1);
+    float3 edge2 = MakeEdge(projected2, projected0, incenter, lastDistance);
+    float cutoff = pow(0.01 / opacity, 1.0 / sigma);
+    float shrink = distance0 * cutoff;
+    if (shrink == 0) shrink = distance1 * cutoff;
+    if (shrink == 0) shrink = lastDistance * cutoff;
+    float3 shrunk0 = float3(edge0.xy, edge0.z / length(edge0.xy) - shrink);
+    float3 shrunk1 = float3(edge1.xy, edge1.z / length(edge1.xy) - shrink);
+    float3 shrunk2 = float3(edge2.xy, edge2.z / length(edge2.xy) - shrink);
+    uint2 rectMin = uint2((Width + 15)/16, (Height + 15)/16);
+    uint2 rectMax = 0;
+    ExtendIntersection(shrunk1, shrunk0, true, rectMin, rectMax);
+    ExtendIntersection(shrunk2, shrunk1, true, rectMin, rectMax);
+    if (lastDistance > -1 || !isfinite(lastDistance)) return;
+    ExtendIntersection(shrunk0, shrunk2, false, rectMin, rectMax);
+    if (any(rectMax <= rectMin)) return;
+    PreparedTriangle prepared;
+    prepared.Edge0 = float4(edge0, 0);
+    prepared.Edge1 = float4(edge1, 0);
+    prepared.Edge2 = float4(edge2, 0);
+    prepared.ColourSigma = float4(EvaluateColour(primitiveId, centre), sigma);
+    prepared.Properties = float4(opacity, 1.0 / lastDistance, view.z, 1);
+    prepared.TileRect = float4(rectMin, rectMax);
+    PreparedOutput[primitiveId] = prepared;
+}
+#else
+StructuredBuffer<PreparedTriangle> PreparedInput;
+StructuredBuffer<uint> TriangleOrder;
+StructuredBuffer<uint2> TileRanges;
+RWStructuredBuffer<float4> ImageOutput;
+RWStructuredBuffer<float4> BlendDiagnostics;
+float3 BackgroundRGB;
+groupshared float4 BatchEdge0[256];
+groupshared float4 BatchEdge1[256];
+groupshared float4 BatchEdge2[256];
+groupshared float4 BatchColour[256];
+groupshared float4 BatchProperties[256];
+groupshared uint ActivePixels;
+
+[numthreads(16, 16, 1)]
+void BlendTriangles(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
+                    uint threadIndex : SV_GroupIndex)
+{
+    uint2 pixel = dispatchId.xy;
+    bool inside = pixel.x < Width && pixel.y < Height;
+    bool done = !inside;
+    uint tile = groupId.y * ((Width + 15)/16) + groupId.x;
+    uint2 range = TileRanges[tile];
+    if (threadIndex == 0)
+    {
+        BlendDiagnostics[tile*4] = float4(Width, Height, range);
+        BlendDiagnostics[tile*4+1] = 0;
+        BlendDiagnostics[tile*4+2] = 0;
+        if (range.x < range.y)
+        {
+            uint first = TriangleOrder[range.x];
+            PreparedTriangle firstTriangle = PreparedInput[first];
+            float4 properties = firstTriangle.Properties;
+            BlendDiagnostics[tile*4+1] = float4(first, properties.x, properties.y, firstTriangle.ColourSigma.w);
+            BlendDiagnostics[tile*4+2] = firstTriangle.Edge0;
+        }
+    }
+    float transmittance = 1;
+    float3 rgb = 0;
+    [loop] for (uint batch = range.x; batch < range.y; batch += 256)
+    {
+        if (threadIndex == 0) ActivePixels = 0;
+        GroupMemoryBarrierWithGroupSync();
+        if (!done) InterlockedAdd(ActivePixels, 1);
+        GroupMemoryBarrierWithGroupSync();
+        if (ActivePixels == 0) break;
+        uint entry = batch + threadIndex;
+        if (entry < range.y)
+        {
+            PreparedTriangle prepared = PreparedInput[TriangleOrder[entry]];
+            BatchEdge0[threadIndex] = prepared.Edge0;
+            BatchEdge1[threadIndex] = prepared.Edge1;
+            BatchEdge2[threadIndex] = prepared.Edge2;
+            BatchColour[threadIndex] = prepared.ColourSigma;
+            BatchProperties[threadIndex] = prepared.Properties;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint count = min(256u, range.y - batch);
+        [loop] for (uint i = 0; !done && i < count; ++i)
+        {
+            float maximum = max(
+                dot(BatchEdge0[i].xy, float2(pixel)) + BatchEdge0[i].z,
+                max(dot(BatchEdge1[i].xy, float2(pixel)) + BatchEdge1[i].z,
+                    dot(BatchEdge2[i].xy, float2(pixel)) + BatchEdge2[i].z));
+            if (maximum > 0) continue;
+            float4 colourSigma = BatchColour[i];
+            float4 properties = BatchProperties[i];
+            float coverage = max(0.0, pow(maximum * properties.y, colourSigma.w));
+            float alpha = min(0.99, properties.x * coverage);
+            if (alpha < 1.0/255.0) continue;
+            float remaining = transmittance * (1 - alpha);
+            // Match native CUDA's early exit, including skipping this contribution.
+            if (remaining < 0.0001)
+            {
+                done = true;
+                break;
+            }
+            rgb += colourSigma.xyz * alpha * transmittance;
+            transmittance = remaining;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (inside)
+        ImageOutput[pixel.y * Width + pixel.x] = float4(rgb + transmittance * BackgroundRGB, 1-transmittance);
+    if (threadIndex == 0)
+        BlendDiagnostics[tile*4+3] = float4(rgb, 1-transmittance);
+}
+#endif
