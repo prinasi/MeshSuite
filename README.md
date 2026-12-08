@@ -499,6 +499,12 @@ Set `MSBENCH_CUDA_BACKENDS` to the backends you need and `MSBENCH_CUDA_ARCHS`
 to your GPU architecture (default `89`); set `MSBENCH_SKIP_CUDA=1` to skip
 extension builds entirely.
 
+## Engine Deployment
+
+The engine projects live in parallel at [`unity/`](unity/) and [`unreal/`](unreal/).
+The [Unreal Engine evaluation guide](unreal/README.md) covers Standard and Custom
+deployment on Mip-NeRF 360 for 2DTS, Triangle Splatting, MeshSplatting and DiffSoup.
+
 ## Unity-native Evaluation
 
 MeshSuite can export method-preserving Unity `.triasset` packages, render Unity

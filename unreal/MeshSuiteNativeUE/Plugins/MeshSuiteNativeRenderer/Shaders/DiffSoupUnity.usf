@@ -1,0 +1,106 @@
+// Adapted from unity/Assets/MeshSuite/Shaders/DiffSoupMetal.shader
+// in MeshSuite at 7e584bffc2baba979bc5354332621836cd7d46f9.
+// Copyright (c) 2026 MeshSuite Contributors. See the repository LICENSE.
+
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<float> Positions;
+StructuredBuffer<uint> Indices;
+StructuredBuffer<float> Features;
+StructuredBuffer<float> Alpha;
+StructuredBuffer<float> Weight0;
+StructuredBuffer<float> Weight1;
+StructuredBuffer<float> Weight2;
+StructuredBuffer<float> Bias0;
+StructuredBuffer<float> Bias1;
+StructuredBuffer<float> Bias2;
+float4 ClipRow0;
+float4 ClipRow1;
+float4 ClipRow2;
+float4 ClipRow3;
+float3 CameraPosition;
+uint Level;
+uint Samples;
+
+struct VertexOutput
+{
+    float4 Position : SV_Position;
+    noperspective float3 Barycentric : TEXCOORD0;
+    nointerpolation uint Face : TEXCOORD1;
+    float3 World : TEXCOORD2;
+};
+
+VertexOutput UnityDiffVS(uint id : SV_VertexID)
+{
+    uint index = Indices[id] * 3;
+    float3 world = float3(Positions[index], Positions[index + 1], Positions[index + 2]);
+    float4 p = float4(world, 1);
+    uint corner = id % 3;
+    VertexOutput output;
+    output.Position = float4(dot(ClipRow0, p), dot(ClipRow1, p), dot(ClipRow2, p), dot(ClipRow3, p));
+    output.Barycentric = corner == 0 ? float3(1, 0, 0) : (corner == 1 ? float3(0, 1, 0) : float3(0, 0, 1));
+    output.Face = id / 3;
+    output.World = world;
+    return output;
+}
+
+float4 UnityDiffPS(VertexOutput input) : SV_Target0
+{
+    uint res = 1u << Level;
+    float2 b = input.Barycentric.xy * res;
+    uint x = min((uint)floor(b.x), res - 1);
+    uint y = min((uint)floor(b.y), res - 1 - x);
+    b -= float2(x, y);
+    bool flip = b.x + b.y > 1;
+    uint offset = flip ? 1u : 0u;
+    uint3 sx = uint3(x + 1, x, x + offset);
+    uint3 sy = uint3(y, y + 1, min(y + offset, res - sx.z));
+    uint3 n = sx + sy;
+    uint3 sampleId = input.Face * Samples + n * (n + 1) / 2 + sy;
+    float w0 = flip ? 1 - b.y : b.x;
+    float w1 = flip ? 1 - b.x : b.y;
+    float w2 = 1 - w0 - w1;
+    float alpha = w0 * Alpha[sampleId.x] + w1 * Alpha[sampleId.y] + w2 * Alpha[sampleId.z];
+
+    float values[16];
+    [unroll] for (uint c = 0; c < 7; ++c)
+        values[c] = w0 * Features[sampleId.x * 7 + c] +
+                    w1 * Features[sampleId.y * 7 + c] + w2 * Features[sampleId.z * 7 + c];
+    clip(alpha - 0.5);
+    float3 d = normalize(CameraPosition - input.World);
+    float xx = d.x*d.x, yy = d.y*d.y, zz = d.z*d.z;
+    values[7] = .2820947918;
+    values[8] = -.4886025119*d.y;
+    values[9] = .4886025119*d.z;
+    values[10] = -.4886025119*d.x;
+    values[11] = 1.09254843*d.x*d.y;
+    values[12] = -1.09254843*d.y*d.z;
+    values[13] = .315391565*(2*zz-xx-yy);
+    values[14] = -1.09254843*d.x*d.z;
+    values[15] = .546274215*(xx-yy);
+
+    float h0[16], h1[16];
+    [unroll] for (uint r0 = 0; r0 < 16; ++r0)
+    {
+        float s = Bias0[r0];
+        [unroll] for (uint c0 = 0; c0 < 16; ++c0)
+            s += Weight0[r0 * 16 + c0] * values[c0];
+        h0[r0] = max(s, 0);
+    }
+    [unroll] for (uint r1 = 0; r1 < 16; ++r1)
+    {
+        float s = Bias1[r1];
+        [unroll] for (uint c1 = 0; c1 < 16; ++c1)
+            s += Weight1[r1 * 16 + c1] * h0[c1];
+        h1[r1] = max(s, 0);
+    }
+    float3 rgb;
+    [unroll] for (uint r2 = 0; r2 < 3; ++r2)
+    {
+        float s = Bias2[r2];
+        [unroll] for (uint c2 = 0; c2 < 16; ++c2)
+            s += Weight2[r2 * 16 + c2] * h1[c2];
+        rgb[r2] = 1 / (1 + exp(-s));
+    }
+    return float4(saturate(lerp(float3(values[0], values[1], values[2]), rgb, values[3])), 1);
+}

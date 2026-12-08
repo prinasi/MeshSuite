@@ -1,0 +1,288 @@
+// Legacy compute renderer adapted from the DiffSoup CUDA rasterizer and ColorMLP.
+// MeshSuite rasterizer, lattice sampling and encoding: msbench/vendor/_csrc/diffsoup_core/cuda/
+// MeshSuite ColorMLP: msbench/vendor/diffsoup/diffsoup/multires.py
+// Upstream CUDA: https://github.com/kenji-tojo/diffsoup/blob/c74e35de74ad0116977b23e7951f4cbc25ab0f6b/src/cuda/rasterize.cu
+// Upstream ColorMLP: https://github.com/kenji-tojo/diffsoup/blob/c74e35de74ad0116977b23e7951f4cbc25ab0f6b/python/diffsoup/multires.py
+// Upstream license: https://github.com/kenji-tojo/diffsoup/blob/c74e35de74ad0116977b23e7951f4cbc25ab0f6b/LICENSE
+
+/*
+MIT License
+
+Copyright (c) 2026 Kenji Tojo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+#include "/Engine/Public/Platform.ush"
+
+uint TriangleCount;
+uint Width;
+uint Height;
+uint Level;
+uint Samples;
+float4 MVPColumn0;
+float4 MVPColumn1;
+float4 MVPColumn2;
+float4 MVPColumn3;
+float4 InverseColumn0;
+float4 InverseColumn1;
+float4 InverseColumn2;
+float4 InverseColumn3;
+float3 BackgroundRGB;
+
+struct PreparedDiff
+{
+    float4 Clip0;
+    float4 Clip1;
+    float4 Clip2;
+    float4 PixelRect;
+    float4 Properties;
+    float4 TileRect;
+};
+
+// The accumulated checkpoint already contains the selected single level.
+// Preserve CUDA's lattice ordering and three-term accumulation order.
+void Lattice(float2 bary, out uint3 index, out float3 weight)
+{
+    uint resolution = 1u << Level;
+    float2 scaled = bary * float(resolution);
+    uint x = min(uint(floor(scaled.x)), resolution-1);
+    uint y = min(uint(floor(scaled.y)), resolution-1-x);
+    scaled -= float2(x,y);
+    uint flip = scaled.x+scaled.y > 1.0 ? 1u : 0u;
+    uint3 xx = uint3(x+1,x,x+flip);
+    uint3 yy = uint3(y,y+1,min(y+flip,resolution-x-flip));
+    uint3 total = xx+yy;
+    index = total*(total+1)/2+yy;
+    float f = float(flip);
+    weight.x = (1-f)*scaled.x+f*(1-scaled.y);
+    weight.y = (1-f)*scaled.y+f*(1-scaled.x);
+    weight.z = 1-weight.x-weight.y;
+}
+
+#if DIFF_STAGE == 0
+#include "/Engine/Private/ComputeShaderUtils.ush"
+
+StructuredBuffer<float> Positions;
+StructuredBuffer<uint> Indices;
+RWStructuredBuffer<PreparedDiff> PreparedOutput;
+
+float4 ProjectVertex(uint vertex)
+{
+    uint i=vertex*3;
+    return MVPColumn0*Positions[i]+MVPColumn1*Positions[i+1]+MVPColumn2*Positions[i+2]+MVPColumn3;
+}
+uint Outcode(float4 p)
+{
+    return (p.x < -p.w ? 1u:0u) | (p.x > p.w ? 2u:0u) |
+           (p.y < -p.w ? 4u:0u) | (p.y > p.w ? 8u:0u) |
+           (p.z < -p.w ? 16u:0u) | (p.z > p.w ? 32u:0u);
+}
+[numthreads(64,1,1)]
+void PrepareDiff(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
+{
+    uint id=GetUnWrappedDispatchThreadId(groupId,threadIndex,64);
+    if (id>=TriangleCount) return;
+    PreparedOutput[id].Properties=0;
+    float4 p0=ProjectVertex(Indices[id*3]);
+    float4 p1=ProjectVertex(Indices[id*3+1]);
+    float4 p2=ProjectVertex(Indices[id*3+2]);
+    if (p0.w<=0 || p1.w<=0 || p2.w<=0) return;
+    if ((Outcode(p0)&Outcode(p1)&Outcode(p2))!=0) return;
+    float3 n0=clamp(p0.xyz/p0.w,-1.0,1.0);
+    float3 n1=clamp(p1.xyz/p1.w,-1.0,1.0);
+    float3 n2=clamp(p2.xyz/p2.w,-1.0,1.0);
+    float2 low=min(n0.xy,min(n1.xy,n2.xy));
+    float2 high=max(n0.xy,max(n1.xy,n2.xy));
+    uint2 pixelMin=uint2(max(floor(0.5*(low+1)*float2(Width,Height)),0.0));
+    uint2 pixelMax=uint2(min(floor(0.5*(high+1)*float2(Width,Height)),float2(Width-1,Height-1)))+1;
+    if (any(pixelMax<=pixelMin)) return;
+    PreparedDiff t;
+    t.Clip0=p0; t.Clip1=p1; t.Clip2=p2;
+    t.PixelRect=float4(pixelMin,pixelMax);
+    t.Properties=float4(0,0,0,1);
+    t.TileRect=float4(pixelMin/16,(pixelMax+15)/16);
+    PreparedOutput[id]=t;
+}
+#elif DIFF_STAGE == 1
+StructuredBuffer<PreparedDiff> PreparedInput;
+StructuredBuffer<uint> TriangleOrder;
+StructuredBuffer<uint2> TileRanges;
+StructuredBuffer<float> Alpha;
+RWStructuredBuffer<float4> RasterOutput;
+[numthreads(8,8,1)]
+void RasterDiff(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint2 pixel=dispatchId.xy;
+    if (pixel.x>=Width || pixel.y>=Height) return;
+    float2 ndc=-1.0+2.0*(float2(pixel)+0.5)/float2(Width,Height);
+    uint2 range=TileRanges[(pixel.y/16)*((Width+15)/16)+pixel.x/16];
+    uint bestKey=0xffffffffu, bestID=0xffffffffu;
+    float4 best=0;
+    [loop] for (uint entry=range.x;entry<range.y;++entry)
+    {
+        uint id=TriangleOrder[entry];
+        PreparedDiff t=PreparedInput[id];
+        if (any(float2(pixel)<t.PixelRect.xy) || any(float2(pixel)>=t.PixelRect.zw)) continue;
+        float2 q0=t.Clip0.xy-ndc*t.Clip0.w;
+        float2 q1=t.Clip1.xy-ndc*t.Clip1.w;
+        float2 q2=t.Clip2.xy-ndc*t.Clip2.w;
+        float a0=q1.x*q2.y-q1.y*q2.x;
+        float a1=q2.x*q0.y-q2.y*q0.x;
+        float a2=q0.x*q1.y-q0.y*q1.x;
+        float area=a0+a1+a2;
+        if (area==0) continue;
+        float invArea=1.0/area;
+        float b0=a0*invArea, b1=a1*invArea, b2=1.0-b0-b1;
+        if (b0<0 || b1<0 || b0+b1>1) continue;
+        float z=(b0*t.Clip0.z+b1*t.Clip1.z+b2*t.Clip2.z)/
+                (b0*t.Clip0.w+b1*t.Clip1.w+b2*t.Clip2.w);
+        if (!isfinite(z) || z<=-1 || z>1) continue;
+        uint key=asuint(z+2.0);
+        if (key>bestKey || (key==bestKey && id>=bestID)) continue;
+        uint3 sampleIndex;float3 weight;
+        Lattice(float2(b0,b1),sampleIndex,weight);
+        float alpha=0;
+        [unroll] for (uint i=0;i<3;++i) alpha+=weight[i]*Alpha[id*Samples+sampleIndex[i]];
+        if (alpha<0.5) continue;
+        bestKey=key;bestID=id;
+        best=float4(b0,b1,z,float(id+1));
+    }
+    RasterOutput[pixel.y*Width+pixel.x]=best;
+}
+#else
+StructuredBuffer<float> Features;
+StructuredBuffer<float> Weight0;
+StructuredBuffer<float> Bias0;
+StructuredBuffer<float> Weight1;
+StructuredBuffer<float> Bias1;
+StructuredBuffer<float> Weight2;
+StructuredBuffer<float> Bias2;
+
+float3 Unproject(float2 ndc,float z)
+{
+    float4 h=InverseColumn0*ndc.x+InverseColumn1*ndc.y+InverseColumn2*z+InverseColumn3;
+    return h.xyz/h.w;
+}
+void BuildDiffColourInputs(uint id, float2 bary, float2 ndc, out float x[16])
+{
+    [unroll] for (uint initIndex=0;initIndex<16;++initIndex) x[initIndex]=0;
+    uint3 sampleIndex;float3 weight;
+    Lattice(bary,sampleIndex,weight);
+    [unroll] for (uint i=0;i<3;++i)
+        [unroll] for (uint featureIndex=0;featureIndex<7;++featureIndex)
+            x[featureIndex]+=weight[i]*Features[(id*Samples+sampleIndex[i])*7+featureIndex];
+    float3 direction=normalize(Unproject(ndc,-1)-Unproject(ndc,1));
+    float dx=direction.x,dy=direction.y,dz=direction.z;
+    x[7]=0.28209479177387814;
+    x[8]=-0.4886025119029199*dy;
+    x[9]=0.4886025119029199*dz;
+    x[10]=-0.4886025119029199*dx;
+    x[11]=1.0925484305920792*dx*dy;
+    x[12]=-1.0925484305920792*dy*dz;
+    x[13]=0.31539156525252005*(2*dz*dz-dx*dx-dy*dy);
+    x[14]=-1.0925484305920792*dx*dz;
+    x[15]=0.5462742152960396*(dx*dx-dy*dy);
+}
+
+float3 EvaluateDiffColour(float x[16])
+{
+    float h0[16],h1[16];
+    [unroll] for (uint row1=0;row1<16;++row1)
+    {
+        float sum=0;
+        [unroll] for (uint column1=0;column1<16;++column1) sum+=Weight0[row1*16+column1]*x[column1];
+        h0[row1]=max(sum+Bias0[row1],0.0);
+    }
+    [unroll] for (uint row2=0;row2<16;++row2)
+    {
+        float sum=0;
+        [unroll] for (uint column2=0;column2<16;++column2) sum+=Weight1[row2*16+column2]*h0[column2];
+        h1[row2]=max(sum+Bias1[row2],0.0);
+    }
+    float3 rgb;
+    [unroll] for (uint row3=0;row3<3;++row3)
+    {
+        float sum=0;
+        [unroll] for (uint column3=0;column3<16;++column3) sum+=Weight2[row3*16+column3]*h1[column3];
+        float y=1.0/(1.0+exp(-(sum+Bias2[row3])));
+        rgb[row3]=(1-x[3])*x[row3]+x[3]*y;
+    }
+    return rgb;
+}
+
+#if DIFF_STAGE == 2
+StructuredBuffer<float4> RasterInput;
+RWStructuredBuffer<float4> ImageOutput;
+RWStructuredBuffer<float> MlpInputOutput;
+[numthreads(8,8,1)]
+void ShadeDiff(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint2 pixel=dispatchId.xy;
+    if (pixel.x>=Width || pixel.y>=Height) return;
+    uint p=pixel.y*Width+pixel.x;
+    float4 raster=RasterInput[p];
+    if (raster.w<=0)
+    {
+        ImageOutput[p]=float4(BackgroundRGB,0);
+        [unroll] for (uint clearIndex=0;clearIndex<16;++clearIndex) MlpInputOutput[p*16+clearIndex]=0;
+        return;
+    }
+    float2 ndc=-1.0+2.0*(float2(pixel)+0.5)/float2(Width,Height);
+    float x[16];
+    BuildDiffColourInputs(uint(raster.w)-1,raster.xy,ndc,x);
+    [unroll] for (uint saveIndex=0;saveIndex<16;++saveIndex) MlpInputOutput[p*16+saveIndex]=x[saveIndex];
+    ImageOutput[p]=float4(EvaluateDiffColour(x),1);
+}
+#elif DIFF_STAGE == 3
+StructuredBuffer<float> Positions;
+StructuredBuffer<uint> Indices;
+
+struct DiffOpaqueVertex
+{
+    float4 Position : SV_Position;
+    float2 Barycentric : TEXCOORD0;
+    nointerpolation uint Face : TEXCOORD1;
+};
+
+DiffOpaqueVertex DiffOpaqueVS(uint id : SV_VertexID)
+{
+    uint index=Indices[id]*3;
+    float4 clipPosition=MVPColumn0*Positions[index]+MVPColumn1*Positions[index+1]+
+                        MVPColumn2*Positions[index+2]+MVPColumn3;
+    DiffOpaqueVertex output;
+    // DiffSoup's exported projection uses clip-space Z in [-W, W].
+    output.Position=float4(clipPosition.x,-clipPosition.y,0.5*(clipPosition.w-clipPosition.z),clipPosition.w);
+    uint corner=id%3;
+    output.Barycentric=float2(corner==0 ? 1.0 : 0.0,corner==1 ? 1.0 : 0.0);
+    output.Face=id/3;
+    return output;
+}
+
+float4 DiffOpaquePS(DiffOpaqueVertex input) : SV_Target0
+{
+    float2 bary=saturate(input.Barycentric);
+    bary/=max(1.0,bary.x+bary.y);
+    float2 ndc=-1.0+2.0*input.Position.xy/float2(Width,Height);
+    float x[16];
+    BuildDiffColourInputs(input.Face,bary,ndc,x);
+    return float4(EvaluateDiffColour(x),1);
+}
+#endif
+#endif

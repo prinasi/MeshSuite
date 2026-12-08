@@ -1,0 +1,261 @@
+// Forward-rendering equations adapted from the 2D Triangle Splatting CUDA rasterizer.
+// MeshSuite source: msbench/vendor/_csrc/d2ts_rasterization/src/forward.cu
+// Upstream source: https://github.com/GaodeRender/triangle-splatting/blob/eef0120c74a698c78cef49eddc6a1fd7b66c6601/submodules/diff-triangle-rasterization/src/forward.cu
+// Upstream license: https://github.com/GaodeRender/triangle-splatting/blob/eef0120c74a698c78cef49eddc6a1fd7b66c6601/LICENSE
+
+/*
+MIT License
+
+Copyright (c) 2025 Alibaba, Inc. and its affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+#include "/Engine/Public/Platform.ush"
+
+uint TriangleCount;
+uint Width;
+uint Height;
+uint ShDegree;
+uint ShCoefficientCount;
+float Gamma;
+float VertexRescale;
+float OpacityFloor;
+float SteThreshold;
+uint BackCulling;
+float TanFovX;
+float TanFovY;
+float3 CameraCenter;
+float4 ViewColumn0;
+float4 ViewColumn1;
+float4 ViewColumn2;
+float4 ProjectionColumn0;
+float4 ProjectionColumn1;
+float4 ProjectionColumn2;
+float4 ProjectionColumn3;
+
+struct PreparedTriangle
+{
+    float4 Edge0;
+    float4 Edge1;
+    float4 Edge2;
+    float4 ColourSigma;
+    float4 Properties;
+    float4 TileRect;
+};
+
+#if PREPROCESS
+#include "/Engine/Private/ComputeShaderUtils.ush"
+
+StructuredBuffer<float> Positions;
+StructuredBuffer<float> OpacityLogits;
+StructuredBuffer<float> ShDC;
+StructuredBuffer<float> ShRest;
+RWStructuredBuffer<PreparedTriangle> PreparedOutput;
+
+float3 ReadPosition(uint index)
+{
+    return float3(Positions[index * 3], Positions[index * 3 + 1], Positions[index * 3 + 2]);
+}
+
+float3 ReadSH(uint primitiveId, uint coefficient)
+{
+    if (coefficient == 0)
+    {
+        uint index = primitiveId * 3;
+        return float3(ShDC[index], ShDC[index + 1], ShDC[index + 2]);
+    }
+    uint index = (primitiveId * (ShCoefficientCount - 1) + coefficient - 1) * 3;
+    return float3(ShRest[index], ShRest[index + 1], ShRest[index + 2]);
+}
+
+float3 EvaluateColour(uint primitiveId, float3 centre)
+{
+    float3 direction = normalize(centre - CameraCenter);
+    float x = direction.x, y = direction.y, z = direction.z;
+    float3 rgb = 0.28209479177387814 * ReadSH(primitiveId, 0);
+    if (ShDegree > 0)
+    {
+        rgb = rgb - 0.4886025119029199 * y * ReadSH(primitiveId, 1)
+                  + 0.4886025119029199 * z * ReadSH(primitiveId, 2)
+                  - 0.4886025119029199 * x * ReadSH(primitiveId, 3);
+    }
+    if (ShDegree > 1)
+    {
+        float xx = x*x, yy = y*y, zz = z*z;
+        rgb += 1.0925484305920792 * x*y * ReadSH(primitiveId, 4)
+             - 1.0925484305920792 * y*z * ReadSH(primitiveId, 5)
+             + 0.31539156525252005 * (2*zz-xx-yy) * ReadSH(primitiveId, 6)
+             - 1.0925484305920792 * x*z * ReadSH(primitiveId, 7)
+             + 0.5462742152960396 * (xx-yy) * ReadSH(primitiveId, 8);
+        if (ShDegree > 2)
+        {
+            rgb += -0.5900435899266435 * y*(3*xx-yy) * ReadSH(primitiveId, 9)
+                   +2.890611442640554 * x*y*z * ReadSH(primitiveId, 10)
+                   -0.4570457994644658 * y*(4*zz-xx-yy) * ReadSH(primitiveId, 11)
+                   +0.3731763325901154 * z*(2*zz-3*xx-3*yy) * ReadSH(primitiveId, 12)
+                   -0.4570457994644658 * x*(4*zz-xx-yy) * ReadSH(primitiveId, 13)
+                   +1.445305721320277 * z*(xx-yy) * ReadSH(primitiveId, 14)
+                   -0.5900435899266435 * x*(xx-3*yy) * ReadSH(primitiveId, 15);
+        }
+    }
+    // The native code clamps only the lower bound at this stage.
+    return max(rgb + 0.5, 0.0);
+}
+
+// Edge0..2 store the three view-space vertices for the ray-plane kernel.
+float3 ToView(float3 p)
+{
+    return float3(dot(float4(p, 1), ViewColumn0), dot(float4(p, 1), ViewColumn1), dot(float4(p, 1), ViewColumn2));
+}
+float3 ProjectView(float3 p)
+{
+    float4 h = float4(p, 1);
+    float invW = 1.0 / (abs(dot(h, ProjectionColumn3)) + 1e-8);
+    return float3(dot(h, ProjectionColumn0), dot(h, ProjectionColumn1), dot(h, ProjectionColumn2)) * invW;
+}
+float2 ToPixel(float3 p)
+{
+    return (p.xy + 1.0) * float2(Width, Height) * 0.5 - 0.5;
+}
+[numthreads(64, 1, 1)]
+void PrepareTriangles(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
+{
+    uint id = GetUnWrappedDispatchThreadId(groupId, threadIndex, 64);
+    if (id >= TriangleCount) return;
+    PreparedOutput[id].Properties = 0;
+    float3 raw0 = ReadPosition(id*3), raw1 = ReadPosition(id*3+1), raw2 = ReadPosition(id*3+2);
+    float3 centre = (raw0+raw1+raw2)/3.0;
+    // PyTorch evaluates subtraction, multiplication and addition separately.
+    precise float3 corner0 = (raw0-centre)*VertexRescale+centre;
+    precise float3 corner1 = (raw1-centre)*VertexRescale+centre;
+    precise float3 corner2 = (raw2-centre)*VertexRescale+centre;
+    float3 v0 = ToView(corner0), v1 = ToView(corner1), v2 = ToView(corner2);
+    float3 cv = (v0+v1+v2)/3.0;
+    if (length(cross(v1-v0, v2-v0)) < 1e-8) return;
+    float dilation = pow(-2.0*log(1.0/255.0), 0.5/Gamma);
+    float3 d0 = cv+dilation*(v0-cv), d1 = cv+dilation*(v1-cv), d2 = cv+dilation*(v2-cv);
+    float3 q0 = ProjectView(d0), q1 = ProjectView(d1), q2 = ProjectView(d2);
+    if (q0.z <= 0 && q1.z <= 0 && q2.z <= 0) return;
+    if (d0.z <= 1e-8) { d0.z = 0.001; q0 = ProjectView(d0); }
+    if (d1.z <= 1e-8) { d1.z = 0.001; q1 = ProjectView(d1); }
+    if (d2.z <= 1e-8) { d2.z = 0.001; q2 = ProjectView(d2); }
+    if (BackCulling != 0 && cross(q1-q0, q2-q0).z >= 0) return;
+    float2 low = min(ToPixel(q0), min(ToPixel(q1), ToPixel(q2)));
+    float2 high = max(ToPixel(q0), max(ToPixel(q1), ToPixel(q2)));
+    if (any(low >= float2(Width,Height)-0.5) || any(high < -0.5)) return;
+    uint2 grid = uint2((Width+15)/16, (Height+15)/16);
+    uint2 rectMin = uint2(clamp((low+0.5)/16.0, 0.0, float2(grid)));
+    uint2 rectMax = uint2(clamp((high+0.5+16.0)/16.0, 0.0, float2(grid)));
+    if (any(rectMax <= rectMin)) return;
+    float opacity = (1.0/(1.0+exp(-OpacityLogits[id])))*(1-OpacityFloor)+OpacityFloor;
+    if (SteThreshold >= 0) opacity = opacity >= SteThreshold ? 1.0 : 0.0;
+    PreparedTriangle t;
+    t.Edge0 = float4(v0,0);
+    t.Edge1 = float4(v1,0);
+    t.Edge2 = float4(v2,0);
+    t.ColourSigma = float4(EvaluateColour(id,(corner0+corner1+corner2)/3.0), Gamma);
+    t.Properties = float4(opacity,0,max(cv.z,0.0),1);
+    t.TileRect = float4(rectMin,rectMax);
+    PreparedOutput[id] = t;
+}
+#else
+StructuredBuffer<PreparedTriangle> PreparedInput;
+StructuredBuffer<uint> TriangleOrder;
+StructuredBuffer<uint2> TileRanges;
+RWStructuredBuffer<float4> ImageOutput;
+RWStructuredBuffer<float4> BlendDiagnostics;
+float3 BackgroundRGB;
+groupshared float4 BatchV0[256];
+groupshared float4 BatchV1[256];
+groupshared float4 BatchV2[256];
+groupshared float4 BatchColour[256];
+groupshared float4 BatchProperties[256];
+groupshared uint ActivePixels;
+[numthreads(16,16,1)]
+void BlendTriangles(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex)
+{
+    uint2 pixel = dispatchId.xy;
+    bool inside = pixel.x < Width && pixel.y < Height;
+    bool done = !inside;
+    float3 ray = float3(TanFovX*(2.0*pixel.x-Width+1.0)/Width, TanFovY*(2.0*pixel.y-Height+1.0)/Height, 1);
+    uint tile = groupId.y*((Width+15)/16)+groupId.x;
+    uint2 range = TileRanges[tile];
+    if (threadIndex == 0)
+    {
+        BlendDiagnostics[tile*4] = float4(Width,Height,range);
+        BlendDiagnostics[tile*4+1] = 0;
+        BlendDiagnostics[tile*4+2] = 0;
+        if (range.x < range.y)
+        {
+            uint first = TriangleOrder[range.x];
+            PreparedTriangle t = PreparedInput[first];
+            BlendDiagnostics[tile*4+1] = float4(first,t.Properties.x,t.Properties.z,t.ColourSigma.w);
+            BlendDiagnostics[tile*4+2] = t.Edge0;
+        }
+    }
+    float T = 1;
+    float3 rgb = 0;
+    [loop] for (uint batch=range.x; batch<range.y; batch+=256)
+    {
+        if (threadIndex == 0) ActivePixels = 0;
+        GroupMemoryBarrierWithGroupSync();
+        if (!done) InterlockedAdd(ActivePixels,1);
+        GroupMemoryBarrierWithGroupSync();
+        if (ActivePixels == 0) break;
+        uint entry = batch+threadIndex;
+        if (entry < range.y)
+        {
+            PreparedTriangle t = PreparedInput[TriangleOrder[entry]];
+            BatchV0[threadIndex]=t.Edge0;
+            BatchV1[threadIndex]=t.Edge1;
+            BatchV2[threadIndex]=t.Edge2;
+            BatchColour[threadIndex]=t.ColourSigma;
+            BatchProperties[threadIndex]=t.Properties;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [loop] for (uint i=0; !done && i<min(256u,range.y-batch); ++i)
+        {
+            float3 v0=BatchV0[i].xyz, v1=BatchV1[i].xyz, v2=BatchV2[i].xyz;
+            float3 normal=cross(v1-v0,v2-v0);
+            float denominator=dot(ray,normal);
+            if (abs(denominator)<1e-8) continue;
+            float depth=dot(v0,normal)/denominator;
+            if (depth<0) continue;
+            float3 intersection=depth*ray;
+            float3 p0=v0-intersection, p1=v1-intersection, p2=v2-intersection;
+            float invNorm=1.0/dot(normal,normal);
+            float a0=dot(cross(p1,p2),normal)*invNorm;
+            float a1=dot(cross(p2,p0),normal)*invNorm;
+            float a2=1.0-a0-a1;
+            float eccentricity=1.0-3.0*min(a0,min(a1,a2));
+            if (eccentricity<0 || eccentricity>10) continue;
+            float g=exp(-0.5*pow(eccentricity,2.0*BatchColour[i].w));
+            if (g<1.0/255.0) continue;
+            float alpha=min(0.99,BatchProperties[i].x*g);
+            rgb+=BatchColour[i].xyz*(alpha*T);
+            T*=1-alpha;
+            // Native 2DTS includes this contribution before testing T.
+            if (T<=0.0001) done=true;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (inside) ImageOutput[pixel.y*Width+pixel.x]=float4(rgb+T*BackgroundRGB,1-T);
+    if (threadIndex==0) BlendDiagnostics[tile*4+3]=float4(rgb,1-T);
+}
+#endif

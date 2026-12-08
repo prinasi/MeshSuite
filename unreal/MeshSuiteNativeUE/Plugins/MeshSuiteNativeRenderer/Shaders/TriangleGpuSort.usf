@@ -1,0 +1,305 @@
+// GPU tile duplication, scan and deterministic (tile, depth bits, source ID) sort.
+#include "/Engine/Public/Platform.ush"
+uint ItemCount;
+uint TriangleCount;
+uint GridX;
+uint GridY;
+uint MergeWidth;
+uint GeometryKind;
+#if MESH_RECORD
+#include "/MeshSuiteNative/MeshPreparedTriangle.ush"
+#else
+struct PreparedTriangle
+{
+    float4 Edge0;
+    float4 Edge1;
+    float4 Edge2;
+    float4 ColourSigma;
+    float4 Properties;
+    float4 TileRect;
+};
+#endif
+StructuredBuffer<PreparedTriangle> PreparedInput;
+StructuredBuffer<uint> InputCounts;
+StructuredBuffer<uint> InputOffsets;
+StructuredBuffer<uint> BlockOffsets;
+StructuredBuffer<uint4> InputEntries;
+Buffer<uint> SortedKeys;
+Buffer<uint> SortedValues;
+RWStructuredBuffer<uint> OutputCounts;
+RWStructuredBuffer<uint> OutputOffsets;
+RWStructuredBuffer<uint> OutputSums;
+RWStructuredBuffer<uint> Meta;
+RWStructuredBuffer<uint4> OutputEntries;
+RWBuffer<uint> RadixKeys;
+RWBuffer<uint> RadixValues;
+RWStructuredBuffer<uint> Order;
+RWStructuredBuffer<uint2> Ranges;
+groupshared uint ScanValues[256];
+groupshared uint4 SortValues[256];
+bool LessEntry(uint4 A, uint4 B)
+{
+    return A.x<B.x || (A.x==B.x && (A.y<B.y || (A.y==B.y && A.z<B.z)));
+}
+#if MESH_TILE_CULL
+bool MeshEdgesAreFinite(PreparedTriangle P)
+{
+    return all(isfinite(P.Edge0.xyz)) && all(isfinite(P.Edge1.xyz)) && all(isfinite(P.Edge2.xyz));
+}
+
+bool MeshEdgeExcludesTile(float3 Edge, float2 FirstPixel, float2 LastPixel)
+{
+    // This corner minimizes the signed edge distance over the entire tile.
+    float2 Corner = float2(Edge.x < 0 ? LastPixel.x : FirstPixel.x,
+                           Edge.y < 0 ? LastPixel.y : FirstPixel.y);
+    // Count and emission must make the same choice even though they compile as separate shaders.
+    precise float Distance = (Edge.x * Corner.x + Edge.y * Corner.y) + Edge.z;
+    // Retain near-edge tiles even if BlendTriangles contracts its dot product differently.
+    precise float Magnitude = (abs(Edge.x) * Corner.x + abs(Edge.y) * Corner.y) + abs(Edge.z);
+    precise float Margin = 4.76837158e-7 * Magnitude + 1e-5;
+    return Distance > Margin;
+}
+
+bool MeshTileMayContribute(PreparedTriangle P, uint2 Tile)
+{
+    float2 FirstPixel = float2(Tile) * 16.0;
+    float2 LastPixel = FirstPixel + 15.0;
+    return !MeshEdgeExcludesTile(P.Edge0.xyz, FirstPixel, LastPixel) &&
+           !MeshEdgeExcludesTile(P.Edge1.xyz, FirstPixel, LastPixel) &&
+           !MeshEdgeExcludesTile(P.Edge2.xyz, FirstPixel, LastPixel);
+}
+#endif
+#if BIN_STAGE == 7 || BIN_STAGE == 12
+uint SortedTile(uint Index)
+{
+#if BIN_STAGE == 12
+    return SortedKeys[Index];
+#else
+    return InputEntries[Index].x;
+#endif
+}
+#endif
+#if BIN_STAGE == 8
+groupshared uint4 MergeLeft[256];
+groupshared uint4 MergeRight[256];
+groupshared uint4 MergePartition;
+
+// Stable co-rank of an output diagonal. Equal keys take the left input first.
+// Only lane zero performs these two global searches per output block.
+uint MergeCoRank(uint Diagonal, uint Base, uint LeftCount, uint RightCount)
+{
+    uint Lo=Diagonal>RightCount ? Diagonal-RightCount : 0;
+    uint Hi=min(Diagonal,LeftCount);
+    while (Lo<=Hi)
+    {
+        uint I=Lo+(Hi-Lo)/2, J=Diagonal-I;
+        if (I>0 && J<RightCount)
+        {
+            if (LessEntry(InputEntries[Base+LeftCount+J],InputEntries[Base+I-1]))
+            { Hi=I-1; continue; }
+        }
+        if (J>0 && I<LeftCount)
+        {
+            if (!LessEntry(InputEntries[Base+LeftCount+J-1],InputEntries[Base+I]))
+            { Lo=I+1; continue; }
+        }
+        return I;
+    }
+    return Lo;
+}
+#endif
+[numthreads(256,1,1)]
+void Main(uint3 GroupID : SV_GroupID, uint Local : SV_GroupIndex)
+{
+    uint Block=GroupID.y*65535+GroupID.x;
+    uint Index=Block*256+Local;
+#if BIN_STAGE == 0
+    if (Block>=(ItemCount+255)/256) return;
+    uint Count=0, Visible=0;
+    if (Index<ItemCount)
+    {
+        PreparedTriangle P=PreparedInput[Index];
+        if (P.Properties.w!=0)
+        {
+            float4 R=P.TileRect;
+            // 2DTS stores view vertices, DiffSoup stores clip vertices and zero Z.
+            // Their original CPU paths do not impose 2D edge/positive-Z checks.
+            bool Valid=isfinite(P.Properties.z) && (GeometryKind>=2 || P.Properties.z>0) && all(isfinite(R)) &&
+                R.x>=0 && R.y>=0 && R.z<=GridX && R.w<=GridY && R.z>R.x && R.w>R.y &&
+                (GeometryKind>=2 || (any(P.Edge0.xy!=0) && any(P.Edge1.xy!=0) && any(P.Edge2.xy!=0)));
+            if (!Valid) InterlockedOr(Meta[2],1);
+            else
+            {
+                Count=uint(R.z-R.x)*uint(R.w-R.y);
+                Visible=1;
+#if MESH_TILE_CULL
+                if (MeshEdgesAreFinite(P))
+                {
+                    Count=0;
+                    for (uint Y=uint(R.y);Y<uint(R.w);++Y)
+                        for (uint X=uint(R.x);X<uint(R.z);++X)
+                            Count+=MeshTileMayContribute(P,uint2(X,Y)) ? 1u : 0u;
+                }
+#endif
+            }
+        }
+        OutputCounts[Index]=Count;
+    }
+    ScanValues[Local]=Visible;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint Stride=128;Stride>0;Stride>>=1)
+    {
+        if (Local<Stride) ScanValues[Local]+=ScanValues[Local+Stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (Local==0) InterlockedAdd(Meta[1],ScanValues[0]);
+#elif BIN_STAGE == 1
+    if (Block>=(ItemCount+255)/256) return;
+    uint Value=Index<ItemCount ? InputCounts[Index] : 0;
+    ScanValues[Local]=Value;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint Offset=1;Offset<256;Offset<<=1)
+    {
+        uint Add=Local>=Offset ? ScanValues[Local-Offset] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        uint Before=ScanValues[Local];
+        ScanValues[Local]=Before+Add;
+        if (ScanValues[Local]<Before) InterlockedOr(Meta[2],2);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (Index<ItemCount) OutputOffsets[Index]=ScanValues[Local]-Value;
+    if (Local==255) OutputSums[Block]=ScanValues[Local];
+#elif BIN_STAGE == 2
+    if (Index<ItemCount) OutputOffsets[Index]+=BlockOffsets[Index/256];
+#elif BIN_STAGE == 3
+    if (Index==0) Meta[0]=InputOffsets[ItemCount-1]+InputCounts[ItemCount-1];
+#elif BIN_STAGE == 4 || BIN_STAGE == 11
+    if (Index>=TriangleCount) return;
+#if BIN_STAGE == 11
+    uint Source=SortedValues[Index];
+#else
+    uint Source=Index;
+#endif
+    PreparedTriangle P=PreparedInput[Source];
+    if (P.Properties.w==0) return;
+    uint Offset=InputOffsets[Index];
+#if MESH_TILE_CULL
+    bool CanCull=MeshEdgesAreFinite(P);
+#endif
+    for (uint Y=uint(P.TileRect.y);Y<uint(P.TileRect.w);++Y)
+        for (uint X=uint(P.TileRect.x);X<uint(P.TileRect.z);++X)
+        {
+#if MESH_TILE_CULL
+            if (CanCull && !MeshTileMayContribute(P,uint2(X,Y))) continue;
+#endif
+#if BIN_STAGE == 11
+            RadixKeys[Offset]=Y*GridX+X;
+            RadixValues[Offset++]=Source;
+#else
+            OutputEntries[Offset++]=uint4(Y*GridX+X,asuint(P.Properties.z),Source,0);
+#endif
+        }
+#elif BIN_STAGE == 5
+    if (Block>=(ItemCount+255)/256) return;
+    SortValues[Local]=Index<ItemCount ? InputEntries[Index] : uint4(0xffffffff,0xffffffff,0xffffffff,0);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint Width=2;Width<=256;Width<<=1)
+        for (uint Stride=Width>>1;Stride>0;Stride>>=1)
+        {
+            uint4 A=SortValues[Local], B=SortValues[Local^Stride];
+            bool Ascending=(Local&Width)==0;
+            bool WantMin=((Local&Stride)==0)==Ascending;
+            uint4 Result=WantMin ? (LessEntry(B,A) ? B : A) : (LessEntry(A,B) ? B : A);
+            GroupMemoryBarrierWithGroupSync();
+            SortValues[Local]=Result;
+            GroupMemoryBarrierWithGroupSync();
+        }
+    if (Index<ItemCount) OutputEntries[Index]=SortValues[Local];
+#elif BIN_STAGE == 6
+    if (Index>=ItemCount) return;
+    uint Base=(Index/(MergeWidth*2))*(MergeWidth*2);
+    uint Middle=min(Base+MergeWidth,ItemCount), End=min(Base+MergeWidth*2,ItemCount);
+    bool Left=Index<Middle;
+    uint Lo=Left ? Middle : Base, Hi=Left ? End : Middle;
+    uint4 Value=InputEntries[Index];
+    while (Lo<Hi)
+    {
+        uint Mid=Lo+(Hi-Lo)/2;
+        bool Before=Left ? LessEntry(InputEntries[Mid],Value) : !LessEntry(Value,InputEntries[Mid]);
+        if (Before) Lo=Mid+1; else Hi=Mid;
+    }
+    uint Rank=Left ? Index-Base+Lo-Middle : Index-Middle+Lo-Base;
+    OutputEntries[Base+Rank]=Value;
+#elif BIN_STAGE == 7 || BIN_STAGE == 12
+    if (Index>=ItemCount) return;
+    uint Tile=SortedTile(Index);
+#if BIN_STAGE == 12
+    Order[Index]=SortedValues[Index];
+#else
+    Order[Index]=InputEntries[Index].z;
+#endif
+    if (Index==0 || SortedTile(Index-1)!=Tile)
+    {
+        // One full uint2 store per tile, avoiding racing component writes.
+        uint Lo=Index+1, Hi=ItemCount;
+        while (Lo<Hi)
+        {
+            uint Mid=Lo+(Hi-Lo)/2;
+            if (SortedTile(Mid)==Tile) Lo=Mid+1; else Hi=Mid;
+        }
+        Ranges[Tile]=uint2(Index,Lo);
+    }
+#elif BIN_STAGE == 9
+    if (Index>=ItemCount) return;
+    // Valid positive depths keep their full float32 bits. Empty records can
+    // sort last because their tile count is zero.
+    RadixKeys[Index]=InputCounts[Index]>0 ? asuint(PreparedInput[Index].Properties.z) : 0xffffffffu;
+    RadixValues[Index]=Index;
+#elif BIN_STAGE == 10
+    if (Index<ItemCount) OutputCounts[Index]=InputCounts[SortedValues[Index]];
+#elif BIN_STAGE == 8
+    if (Block>=(ItemCount+255)/256) return;
+    // MergeWidth is a power of two >=256, so an output block never crosses
+    // a merge-pair boundary. The final partial block follows the same rule.
+    uint OutputBase=Block*256;
+    uint Base=(OutputBase/(MergeWidth*2))*(MergeWidth*2);
+    uint LeftCount=min(MergeWidth,ItemCount-Base);
+    uint RightCount=min(MergeWidth,ItemCount-Base-LeftCount);
+    uint Diagonal=OutputBase-Base;
+    uint EndDiagonal=min(Diagonal+256,LeftCount+RightCount);
+    if (Local==0)
+    {
+        uint I=MergeCoRank(Diagonal,Base,LeftCount,RightCount);
+        uint EndI=MergeCoRank(EndDiagonal,Base,LeftCount,RightCount);
+        MergePartition=uint4(I,Diagonal-I,EndI,EndDiagonal-EndI);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint LeftSize=MergePartition.z-MergePartition.x;
+    uint RightSize=MergePartition.w-MergePartition.y;
+    if (Local<LeftSize) MergeLeft[Local]=InputEntries[Base+MergePartition.x+Local];
+    if (Local<RightSize) MergeRight[Local]=InputEntries[Base+LeftCount+MergePartition.y+Local];
+    GroupMemoryBarrierWithGroupSync();
+    if (Local<LeftSize)
+    {
+        uint4 Value=MergeLeft[Local];
+        uint Lo=0,Hi=RightSize;
+        while (Lo<Hi)
+        {
+            uint Mid=Lo+(Hi-Lo)/2;
+            if (LessEntry(MergeRight[Mid],Value)) Lo=Mid+1; else Hi=Mid;
+        }
+        OutputEntries[OutputBase+Local+Lo]=Value;
+    }
+    if (Local<RightSize)
+    {
+        uint4 Value=MergeRight[Local];
+        uint Lo=0,Hi=LeftSize;
+        while (Lo<Hi)
+        {
+            uint Mid=Lo+(Hi-Lo)/2;
+            if (!LessEntry(Value,MergeLeft[Mid])) Lo=Mid+1; else Hi=Mid;
+        }
+        OutputEntries[OutputBase+Local+Lo]=Value;
+    }
+#endif
+}
