@@ -555,11 +555,11 @@ def main() -> int:
                 "warmup_frames": args.profile_warmup,
                 "timed_frames": args.profile_frames,
                 "runtime": "standalone-player",
+                "batchmode": args.batchmode,
                 "gpu_timing_required": args.require_gpu_timing,
                 "gpu_timing_min_fraction": args.gpu_timing_min_fraction,
             },
         }
-        (output / "msbench_run_protocol.json").write_text(json.dumps(run_protocol, indent=2) + "\n")
         command = [
             str(player),
             *unity_graphics_arguments(),
@@ -662,6 +662,15 @@ def main() -> int:
             require_gpu_timing=args.require_gpu_timing,
             gpu_timing_min_fraction=args.gpu_timing_min_fraction,
         )
+        payload = json.loads(profile_path.read_text())
+        payload["run_protocol"] = run_protocol
+        staged_profile = profile_path.with_suffix(".tmp")
+        staged_profile.write_text(json.dumps(payload) + "\n")
+        staged_profile.replace(profile_path)
+        protocol_path = output / "msbench_run_protocol.json"
+        # Preserve the provenance of the quality images when profiling in place.
+        if not protocol_path.is_file() or json.loads(protocol_path.read_text()).get("execution_mode") != "capture":
+            protocol_path.write_text(json.dumps(run_protocol, indent=2) + "\n")
         summary = profile_summary(profile_path)
         print(
             f"[MeshSuite] Player profile complete scene={scene} run={args.profile_run} "

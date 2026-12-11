@@ -1,0 +1,469 @@
+// Forward-rendering equations adapted from msbench/vendor/_csrc/mesh_splatting_rasterization/cuda_rasterizer/forward.cu
+// Original CUDA implementation copyright (C) 2023 Inria / GRAPHDECO.
+// Modifications copyright (C) 2024 University of Liege, KAUST and University of Oxford.
+// Original CUDA terms: msbench/vendor/_csrc/mesh_splatting_rasterization/LICENSE_GS.md
+// Modification terms: msbench/vendor/_csrc/mesh_splatting_rasterization/LICENSE.md
+
+#include "/Engine/Public/Platform.ush"
+
+uint TriangleCount;
+uint VertexCount;
+uint OutputWidth;
+uint OutputHeight;
+float Sigma;
+uint Width;
+uint Height;
+uint ShDegree;
+uint ShCoefficientCount;
+float3 CameraCenter;
+float4 ViewColumn0;
+float4 ViewColumn1;
+float4 ViewColumn2;
+float4 ProjectionColumn0;
+float4 ProjectionColumn1;
+float4 ProjectionColumn2;
+float4 ProjectionColumn3;
+float4 ViewColumn3;
+float VertexRescale;
+
+#include "/MeshSuiteNative/MeshPreparedTriangle.ush"
+
+#if MESH_STAGE < 2 || MESH_STAGE == 4
+StructuredBuffer<float> Positions;
+StructuredBuffer<uint> Indices;
+StructuredBuffer<float> TriangleOpacity;
+RWStructuredBuffer<float4> VertexColours;
+StructuredBuffer<float> ShDC;
+StructuredBuffer<float> ShRest;
+RWStructuredBuffer<PreparedTriangle> PreparedOutput;
+#if MESH_CACHE_VERTEX_PROJECTION
+#if MESH_STAGE == 0
+RWStructuredBuffer<float2> ProjectedVertexOutput;
+#else
+StructuredBuffer<float2> ProjectedVertices;
+#endif
+#endif
+
+float3 ReadPosition(uint index)
+{
+    return float3(Positions[index * 3], Positions[index * 3 + 1], Positions[index * 3 + 2]);
+}
+
+float3 ReadSH(uint primitiveId, uint coefficient)
+{
+    if (coefficient == 0)
+    {
+        uint index = primitiveId * 3;
+        return float3(ShDC[index], ShDC[index + 1], ShDC[index + 2]);
+    }
+    uint index = (primitiveId * (ShCoefficientCount - 1) + coefficient - 1) * 3;
+    return float3(ShRest[index], ShRest[index + 1], ShRest[index + 2]);
+}
+
+float3 EvaluateColour(uint primitiveId, float3 centre)
+{
+    float3 direction = normalize(centre - CameraCenter);
+    float x = direction.x, y = direction.y, z = direction.z;
+    float3 rgb = 0.28209479177387814 * ReadSH(primitiveId, 0);
+    if (ShDegree > 0)
+    {
+        rgb = rgb - 0.4886025119029199 * y * ReadSH(primitiveId, 1)
+                  + 0.4886025119029199 * z * ReadSH(primitiveId, 2)
+                  - 0.4886025119029199 * x * ReadSH(primitiveId, 3);
+    }
+    if (ShDegree > 1)
+    {
+        float xx = x*x, yy = y*y, zz = z*z;
+        rgb += 1.0925484305920792 * x*y * ReadSH(primitiveId, 4)
+             - 1.0925484305920792 * y*z * ReadSH(primitiveId, 5)
+             + 0.31539156525252005 * (2*zz-xx-yy) * ReadSH(primitiveId, 6)
+             - 1.0925484305920792 * x*z * ReadSH(primitiveId, 7)
+             + 0.5462742152960396 * (xx-yy) * ReadSH(primitiveId, 8);
+        if (ShDegree > 2)
+        {
+            rgb += -0.5900435899266435 * y*(3*xx-yy) * ReadSH(primitiveId, 9)
+                   +2.890611442640554 * x*y*z * ReadSH(primitiveId, 10)
+                   -0.4570457994644658 * y*(4*zz-xx-yy) * ReadSH(primitiveId, 11)
+                   +0.3731763325901154 * z*(2*zz-3*xx-3*yy) * ReadSH(primitiveId, 12)
+                   -0.4570457994644658 * x*(4*zz-xx-yy) * ReadSH(primitiveId, 13)
+                   +1.445305721320277 * z*(xx-yy) * ReadSH(primitiveId, 14)
+                   -0.5900435899266435 * x*(xx-3*yy) * ReadSH(primitiveId, 15);
+        }
+    }
+    // The native code clamps only the lower bound at this stage.
+    return max(rgb + 0.5, 0.0);
+}
+
+float2 Project(float3 position)
+{
+    float4 p = float4(position, 1);
+    float reciprocalW = 1.0 / (dot(p, ProjectionColumn3) + 0.0000001);
+    float2 ndc = float2(dot(p, ProjectionColumn0), dot(p, ProjectionColumn1)) * reciprocalW;
+    return ((ndc + 1) * float2(Width, Height) - 1) * 0.5;
+}
+
+void ExtendTileBounds(float2 position, inout uint2 rectMin, inout uint2 rectMax)
+{
+    uint2 grid = uint2((Width + 15) / 16, (Height + 15) / 16);
+    uint2 low = uint2(clamp(floor((position - 5.0) / 16.0), 0.0, float2(grid)));
+    uint2 high = uint2(clamp(ceil((position + 5.0) / 16.0), 0.0, float2(grid)));
+    rectMin = min(rectMin, low);
+    rectMax = max(rectMax, high);
+}
+
+float3 MakeEdge(float2 startPosition, float2 endPosition, float2 incenter, out float centreDistance)
+{
+    float2 delta = endPosition - startPosition;
+    float2 edgeNormal = normalize(float2(delta.y, -delta.x));
+    float offset = -dot(edgeNormal, startPosition);
+    centreDistance = dot(edgeNormal, incenter) + offset;
+    if (centreDistance > 0)
+    {
+        edgeNormal = -edgeNormal;
+        offset = -offset;
+        centreDistance = -centreDistance;
+    }
+    return float3(edgeNormal, offset);
+}
+
+#if MESH_STAGE == 4
+struct TerminalSolidVertex
+{
+    float4 Position : SV_Position;
+    noperspective float3 Colour : TEXCOORD0;
+};
+
+TerminalSolidVertex TerminalSolidVS(uint id : SV_VertexID)
+{
+#if TERMINAL_GEOMETRY == 0
+    uint vertex = Indices[id];
+    float3 position = ReadPosition(vertex);
+    float3 colour = EvaluateColour(vertex, position);
+    float4 projectionInput = float4(position, 1);
+#else
+    uint triangleId = id / 3;
+    uint first = triangleId * 3;
+    float3 centre = (ReadPosition(first) + ReadPosition(first + 1) + ReadPosition(first + 2)) / 3.0;
+    float3 position = ReadPosition(id);
+#if TERMINAL_GEOMETRY == 1
+    // Match the scalar centre.z direction in the native Triangle Splatting kernel.
+    float3 colour = EvaluateColour(triangleId, centre.zzz);
+    float4 projectionInput = float4(position, 1);
+#else
+    precise float3 rescaled = (position - centre) * VertexRescale + centre;
+    float4 worldPosition = float4(rescaled, 1);
+    float3 colour = EvaluateColour(triangleId, centre);
+    float4 projectionInput = float4(dot(worldPosition, ViewColumn0), dot(worldPosition, ViewColumn1),
+                                    dot(worldPosition, ViewColumn2), dot(worldPosition, ViewColumn3));
+#endif
+#endif
+    float clipW = dot(projectionInput, ProjectionColumn3);
+    TerminalSolidVertex output;
+    // Native image coordinates put +Y down. D3D's viewport puts +NDC Y up.
+    // Convert the exported 0..1 forward depth to UE's reversed depth.
+    output.Position = float4(dot(projectionInput, ProjectionColumn0), -dot(projectionInput, ProjectionColumn1),
+                             clipW - dot(projectionInput, ProjectionColumn2), clipW);
+#if TERMINAL_CENTROID_DEPTH
+    uint first = (id / 3) * 3;
+    float3 centre = (ReadPosition(Indices[first]) + ReadPosition(Indices[first + 1]) +
+                     ReadPosition(Indices[first + 2])) / 3.0;
+    float4 centreWorld = float4(centre, 1);
+    float centreW = dot(centreWorld, ProjectionColumn3);
+    if (centreW <= 0.2)
+        output.Position = float4(2, 2, 2, 1);
+    else
+    {
+        // The whole triangle uses its centroid depth. Keep each corner's XY/W.
+        // Reverse the projection column before evaluating it to avoid subtracting
+        // two nearly equal per-triangle depths.
+        precise float reversedDepth = dot(centreWorld, ProjectionColumn3 - ProjectionColumn2) / centreW;
+        output.Position.z = reversedDepth * clipW;
+    }
+#endif
+    output.Colour = colour;
+    return output;
+}
+
+float4 TerminalSolidPS(TerminalSolidVertex input) : SV_Target0
+{
+    return float4(input.Colour, 1);
+}
+#elif MESH_STAGE == 0
+[numthreads(64, 1, 1)]
+void PrepareVertices(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint vertexId = dispatchId.x + dispatchId.y * (65535u * 64u);
+    if (vertexId >= VertexCount) return;
+    float3 position = ReadPosition(vertexId);
+    VertexColours[vertexId] = float4(EvaluateColour(vertexId, position), 0);
+#if MESH_CACHE_VERTEX_PROJECTION
+    ProjectedVertexOutput[vertexId] = Project(position);
+#endif
+}
+#else
+[numthreads(64, 1, 1)]
+void PrepareTriangles(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint primitiveId = dispatchId.x + dispatchId.y * (65535u * 64u);
+    if (primitiveId >= TriangleCount) return;
+    // Mark rejected triangles invalid without writing their unused fields.
+    PreparedOutput[primitiveId].Properties = 0;
+    float opacity = TriangleOpacity[primitiveId];
+    if (opacity < 0.01) return;
+    uint3 vertices = uint3(Indices[primitiveId * 3], Indices[primitiveId * 3 + 1], Indices[primitiveId * 3 + 2]);
+    float3 corner0 = ReadPosition(vertices.x);
+    float3 corner1 = ReadPosition(vertices.y);
+    float3 corner2 = ReadPosition(vertices.z);
+    float3 centre = (corner0 + corner1 + corner2) / 3.0;
+    float3 view = float3(dot(float4(centre, 1), ViewColumn0),
+                        dot(float4(centre, 1), ViewColumn1),
+                        dot(float4(centre, 1), ViewColumn2));
+    // This 0.2 cutoff is hard-coded in native in_frustum_triangle().
+    if (view.z <= 0.2) return;
+    float3 normal = cross(corner1 - corner0, corner2 - corner0);
+    normal = float3(dot(normal, ViewColumn0.xyz),
+                    dot(normal, ViewColumn1.xyz),
+                    dot(normal, ViewColumn2.xyz));
+    normal /= max(length(normal), 0.0001);
+    float cosine = dot(normal, view / max(length(view), 0.0001));
+    if (abs(cosine) < 0.001) return;
+
+#if MESH_CACHE_VERTEX_PROJECTION
+    float2 projected0 = ProjectedVertices[vertices.x];
+    float2 projected1 = ProjectedVertices[vertices.y];
+    float2 projected2 = ProjectedVertices[vertices.z];
+#else
+    float2 projected0 = Project(corner0);
+    float2 projected1 = Project(corner1);
+    float2 projected2 = Project(corner2);
+#endif
+    float2 projectedCentre = Project(centre);
+    float distance = max(length(projected0 - projectedCentre),
+        max(length(projected1 - projectedCentre), length(projected2 - projectedCentre)));
+    if (distance > 1600 || distance < 1) return;
+    float a = length(projected1 - projected2);
+    float b = length(projected0 - projected2);
+    float c = length(projected0 - projected1);
+    float2 incenter = (a*projected0 + b*projected1 + c*projected2) / (a+b+c);
+    float distance0, distance1, lastDistance;
+    float3 edge0 = MakeEdge(projected0, projected1, incenter, distance0);
+    float3 edge1 = MakeEdge(projected1, projected2, incenter, distance1);
+    float3 edge2 = MakeEdge(projected2, projected0, incenter, lastDistance);
+    if (lastDistance > -1 || !isfinite(lastDistance)) return;
+    uint2 rectMin = uint2((Width + 15)/16, (Height + 15)/16);
+    uint2 rectMax = 0;
+    ExtendTileBounds(projected0, rectMin, rectMax);
+    ExtendTileBounds(projected1, rectMin, rectMax);
+    ExtendTileBounds(projected2, rectMin, rectMax);
+    if (any(rectMax <= rectMin)) return;
+    PreparedTriangle prepared;
+#if MESH_COMPACT_RECORD
+    prepared.Edge0 = edge0;
+    prepared.Edge1 = edge1;
+    prepared.Edge2 = edge2;
+    prepared.Screen0 = projected0;
+    prepared.Screen1 = projected1;
+    prepared.Screen2 = projected2;
+    prepared.Colour0 = VertexColours[vertices.x].xyz;
+    prepared.Colour1 = VertexColours[vertices.y].xyz;
+    prepared.Colour2 = VertexColours[vertices.z].xyz;
+#else
+    prepared.Edge0 = float4(edge0, 0);
+    prepared.Edge1 = float4(edge1, 0);
+    prepared.Edge2 = float4(edge2, 0);
+    prepared.ColourSigma = float4(0, 0, 0, Sigma);
+    prepared.Screen0 = float4(projected0, 0, 0);
+    prepared.Colour0 = VertexColours[vertices.x];
+    prepared.Screen1 = float4(projected1, 0, 0);
+    prepared.Colour1 = VertexColours[vertices.y];
+    prepared.Screen2 = float4(projected2, 0, 0);
+    prepared.Colour2 = VertexColours[vertices.z];
+#endif
+    prepared.Properties = float4(opacity, 1.0 / lastDistance, view.z, 1);
+    prepared.TileRect = float4(rectMin, rectMax);
+    PreparedOutput[primitiveId] = prepared;
+}
+#endif
+#elif MESH_STAGE == 2
+StructuredBuffer<PreparedTriangle> PreparedInput;
+StructuredBuffer<uint> TriangleOrder;
+StructuredBuffer<uint2> TileRanges;
+RWStructuredBuffer<float4> ImageOutput;
+RWStructuredBuffer<float4> BlendDiagnostics;
+float3 BackgroundRGB;
+#if MESH_ALIGN_BLEND_SHARED
+// Expand compact fields locally to isolate shared-memory alignment from the
+// global record stride and the per-view sigma used by both compact variants.
+#define MESH_BATCH_TYPE(RecordType) float4
+#define MESH_BATCH_EDGE(Value) float4(Value, 0)
+#define MESH_BATCH_SCREEN(Value) float4(Value, 0, 0)
+#define MESH_BATCH_COLOUR(Value) float4(Value, 0)
+#else
+#define MESH_BATCH_TYPE(RecordType) RecordType
+#define MESH_BATCH_EDGE(Value) (Value)
+#define MESH_BATCH_SCREEN(Value) (Value)
+#define MESH_BATCH_COLOUR(Value) (Value)
+#endif
+groupshared MESH_BATCH_TYPE(MESH_EDGE_TYPE) BatchEdge0[128];
+groupshared MESH_BATCH_TYPE(MESH_EDGE_TYPE) BatchEdge1[128];
+groupshared MESH_BATCH_TYPE(MESH_EDGE_TYPE) BatchEdge2[128];
+#if !MESH_COMPACT_RECORD
+groupshared float4 BatchColour[128];
+#endif
+groupshared float4 BatchProperties[128];
+groupshared MESH_BATCH_TYPE(MESH_SCREEN_TYPE) BatchScreen0[128];
+groupshared MESH_BATCH_TYPE(MESH_SCREEN_TYPE) BatchScreen1[128];
+groupshared MESH_BATCH_TYPE(MESH_SCREEN_TYPE) BatchScreen2[128];
+groupshared MESH_BATCH_TYPE(MESH_COLOUR_TYPE) BatchColour0[128];
+groupshared MESH_BATCH_TYPE(MESH_COLOUR_TYPE) BatchColour1[128];
+groupshared MESH_BATCH_TYPE(MESH_COLOUR_TYPE) BatchColour2[128];
+groupshared uint ActivePixels;
+#if MESH_FUSED_DOWNSAMPLE
+groupshared float4 TileImage[16][16];
+#endif
+
+[numthreads(16, 16, 1)]
+void BlendTriangles(uint3 dispatchId : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
+                    uint3 local : SV_GroupThreadID, uint threadIndex : SV_GroupIndex)
+{
+    uint2 pixel = dispatchId.xy;
+    bool inside = pixel.x < Width && pixel.y < Height;
+    bool done = !inside;
+    uint tile = groupId.y * ((Width + 15)/16) + groupId.x;
+    uint2 range = TileRanges[tile];
+    if (threadIndex == 0)
+    {
+        BlendDiagnostics[tile*4] = float4(Width, Height, range);
+        BlendDiagnostics[tile*4+1] = 0;
+        BlendDiagnostics[tile*4+2] = 0;
+        if (range.x < range.y)
+        {
+            uint first = TriangleOrder[range.x];
+            PreparedTriangle firstTriangle = PreparedInput[first];
+            float4 properties = firstTriangle.Properties;
+#if MESH_COMPACT_RECORD
+            BlendDiagnostics[tile*4+1] = float4(first, properties.x, properties.y, Sigma);
+            BlendDiagnostics[tile*4+2] = float4(firstTriangle.Edge0, 0);
+#else
+            BlendDiagnostics[tile*4+1] = float4(first, properties.x, properties.y, firstTriangle.ColourSigma.w);
+            BlendDiagnostics[tile*4+2] = firstTriangle.Edge0;
+#endif
+        }
+    }
+    float transmittance = 1;
+    float3 rgb = 0;
+    [loop] for (uint batch = range.x; batch < range.y; batch += 128)
+    {
+        if (threadIndex == 0) ActivePixels = 0;
+        GroupMemoryBarrierWithGroupSync();
+        if (!done) InterlockedAdd(ActivePixels, 1);
+        GroupMemoryBarrierWithGroupSync();
+        if (ActivePixels == 0) break;
+        uint entry = batch + threadIndex;
+        if (threadIndex < 128 && entry < range.y)
+        {
+            PreparedTriangle prepared = PreparedInput[TriangleOrder[entry]];
+            BatchEdge0[threadIndex] = MESH_BATCH_EDGE(prepared.Edge0);
+            BatchEdge1[threadIndex] = MESH_BATCH_EDGE(prepared.Edge1);
+            BatchEdge2[threadIndex] = MESH_BATCH_EDGE(prepared.Edge2);
+#if !MESH_COMPACT_RECORD
+            BatchColour[threadIndex] = prepared.ColourSigma;
+#endif
+            BatchProperties[threadIndex] = prepared.Properties;
+            BatchScreen0[threadIndex] = MESH_BATCH_SCREEN(prepared.Screen0);
+            BatchScreen1[threadIndex] = MESH_BATCH_SCREEN(prepared.Screen1);
+            BatchScreen2[threadIndex] = MESH_BATCH_SCREEN(prepared.Screen2);
+            BatchColour0[threadIndex] = MESH_BATCH_COLOUR(prepared.Colour0);
+            BatchColour1[threadIndex] = MESH_BATCH_COLOUR(prepared.Colour1);
+            BatchColour2[threadIndex] = MESH_BATCH_COLOUR(prepared.Colour2);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint count = min(128u, range.y - batch);
+        [loop] for (uint i = 0; !done && i < count; ++i)
+        {
+            float maximum = max(
+                dot(BatchEdge0[i].xy, float2(pixel)) + BatchEdge0[i].z,
+                max(dot(BatchEdge1[i].xy, float2(pixel)) + BatchEdge1[i].z,
+                    dot(BatchEdge2[i].xy, float2(pixel)) + BatchEdge2[i].z));
+            if (maximum > 0) continue;
+#if MESH_COMPACT_RECORD
+            const float sigma = Sigma;
+#else
+            const float sigma = BatchColour[i].w;
+#endif
+            float4 properties = BatchProperties[i];
+            float coverage = max(0.0, pow(maximum * properties.y, sigma));
+            float alpha = min(0.999, properties.x * coverage);
+            if (alpha < 1.0/255.0) continue;
+            float remaining = transmittance * (1 - alpha);
+            // Match native CUDA's early exit, including skipping this contribution.
+            if (remaining < 0.0001)
+            {
+                done = true;
+                break;
+            }
+            float2 v0 = BatchScreen1[i].xy - BatchScreen0[i].xy;
+            float2 v1 = BatchScreen2[i].xy - BatchScreen0[i].xy;
+            float2 v2 = float2(pixel) - BatchScreen0[i].xy;
+            float invDen = 1.0 / (v0.x*v1.y - v1.x*v0.y);
+            float b0 = (v2.x*v1.y - v1.x*v2.y) * invDen;
+            float b1 = (-v2.x*v0.y + v0.x*v2.y) * invDen;
+            float b2 = 1.0 - b0 - b1;
+            float3 colour = b2*BatchColour0[i].xyz + b0*BatchColour1[i].xyz + b1*BatchColour2[i].xyz;
+            rgb += colour * alpha * transmittance;
+            transmittance = remaining;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    const float4 shaded = float4(rgb + transmittance * BackgroundRGB, 1-transmittance);
+#if MESH_FUSED_DOWNSAMPLE
+    if (inside)
+        TileImage[local.y][local.x] = shaded;
+    GroupMemoryBarrierWithGroupSync();
+    // The 4x render dimensions are multiples of four, so each output pixel's
+    // complete footprint lies within one tile, including at the image edges.
+    if (inside && all(local.xy % 4 == 0))
+    {
+        float4 sum = 0;
+        [unroll] for (uint y = 0; y < 4; ++y)
+            [unroll] for (uint x = 0; x < 4; ++x)
+                sum += TileImage[local.y + y][local.x + x];
+        ImageOutput[(pixel.y / 4) * (Width / 4) + pixel.x / 4] = sum / 4.0 / 4.0;
+    }
+#else
+    if (inside)
+        ImageOutput[pixel.y * Width + pixel.x] = shaded;
+#endif
+    if (threadIndex == 0)
+        BlendDiagnostics[tile*4+3] = float4(rgb, 1-transmittance);
+}
+#elif MESH_STAGE == 5
+Texture2D<float4> SupersampledColor;
+RWTexture2D<float4> ResolvedColor;
+
+[numthreads(8, 8, 1)]
+void ResolveTerminalImage(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint2 pixel = dispatchId.xy;
+    if (pixel.x >= OutputWidth || pixel.y >= OutputHeight) return;
+    float4 sum = 0;
+    [unroll] for (uint y = 0; y < 4; ++y)
+        [unroll] for (uint x = 0; x < 4; ++x)
+            sum += SupersampledColor.Load(int3(pixel * 4 + uint2(x, y), 0));
+    ResolvedColor[pixel] = sum / 16.0;
+}
+#else
+StructuredBuffer<float4> HighImage;
+RWStructuredBuffer<float4> ImageOutput;
+[numthreads(8, 8, 1)]
+void DownsampleImage(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint2 pixel = dispatchId.xy;
+    if (pixel.x >= OutputWidth || pixel.y >= OutputHeight) return;
+    float4 sum = 0;
+    [unroll] for (uint y = 0; y < 4; ++y)
+        [unroll] for (uint x = 0; x < 4; ++x)
+            sum += HighImage[(pixel.y*4+y)*Width + pixel.x*4+x];
+    ImageOutput[pixel.y*OutputWidth + pixel.x] = sum / 4.0 / 4.0;
+}
+#endif
