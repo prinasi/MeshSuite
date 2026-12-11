@@ -124,7 +124,7 @@ static int32 RenderTriangleGpuView(const FString& Output,const TSharedPtr<FJsonO
             // Extraction keeps the image pass alive without transferring pixels to CPU.
             Graph.QueueBufferExtraction(ImageBuffer,&FinalImageGPU);
             Graph.Execute();
-            Commands.SubmitAndBlockUntilGPUIdle();
+            SubmitMeshSuiteWorkAndWait(Commands);
             OK=FinalImageGPU.IsValid();
         }
         else

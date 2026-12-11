@@ -157,7 +157,7 @@ static bool LoadDiffSoupWeights(const FString& ManifestFile, const TSharedPtr<FJ
 
 static bool LoadContinuousDiffSoupWeights(const FString& ManifestPath, const TSharedPtr<FJsonObject>& Manifest,
     int32 Count, int32 Vertices, const TArray<TSharedPtr<FJsonObject>>& References,
-    int32& Level, int32& Samples, FDiffSoupWeights& Weights)
+    int32& Level, int32& Samples, FDiffSoupWeights& Weights, bool bAllowFlippedOutput = false)
 {
     if (References.IsEmpty())
         return false;
@@ -175,7 +175,7 @@ static bool LoadContinuousDiffSoupWeights(const FString& ManifestPath, const TSh
             Runtime->GetIntegerField(TEXT("vertex_count")) != Vertices ||
             Runtime->GetIntegerField(TEXT("feature_dim")) != 7 ||
             Runtime->GetIntegerField(TEXT("mlp_input_dim")) != 16 ||
-            Runtime->GetBoolField(TEXT("stochastic")) || Runtime->GetBoolField(TEXT("output_y_flipped")) ||
+            Runtime->GetBoolField(TEXT("stochastic")) || (!bAllowFlippedOutput && Runtime->GetBoolField(TEXT("output_y_flipped"))) ||
             Runtime->GetNumberField(TEXT("alpha_threshold")) != 0.5)
             return false;
     }

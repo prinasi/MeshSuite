@@ -3,8 +3,55 @@
 import math
 from pathlib import Path
 import struct
+from dataclasses import dataclass
 
 import numpy as np
+
+from input_validation import load_json, sha256
+
+
+@dataclass(frozen=True)
+class CameraProtocol:
+    dataset: str
+    scene: str
+    image_dir: str
+    cameras: list[dict]
+    training_views: int
+
+
+def deployment_cameras(config, sparse, method, size, view_names):
+    """Use the Unity test split and order, including for synthetic replays."""
+    source = config.get("config", config)["dataset"]
+    effective = config.get("effective_dataset", source)
+    dataset = source.get("name", "mipnerf360")
+    root = Path(effective["root"])
+    scene = source.get("scene") or root.name
+    image_dir = effective.get("image_dir", "images")
+    if dataset == "nerf_synthetic":
+        holdout = 1
+        scene_record = load_json(sparse.parent.parent / "replay.json")
+        if (scene_record["background"] != source.get("background", "white") or
+                scene_record["source_sha256"] != sha256(root / "transforms_test.json")):
+            raise ValueError("Synthetic replay does not match the configured test views and background")
+        training_views = len(load_json(root / "transforms_train.json")["frames"])
+    elif dataset in {"mipnerf360", "tandt"}:
+        holdout = 8
+        if effective.get("eval_every", 8) != holdout or effective.get("resolution") != 1:
+            raise ValueError(f"{dataset} deployment requires the Unity 1-in-8 split and stored image dimensions")
+        if dataset == "mipnerf360":
+            expected = "images_2" if scene in {"bonsai", "counter", "kitchen", "room"} and method != "diffsoup" else "images_4"
+            if image_dir != expected:
+                raise ValueError(f"Expected {expected} for {method} on {scene}")
+    else:
+        raise ValueError(f"Unsupported deployment dataset: {dataset}")
+
+    all_views = colmap_views(sparse, 1, 1, render_size=size)
+    cameras = list(camera_rows(all_views[::holdout], size))
+    if {camera["name"] for camera in cameras} != set(view_names) or len(cameras) != len(view_names):
+        raise ValueError("Replay held-out views differ from the reference batch")
+    if dataset != "nerf_synthetic":
+        training_views = len(all_views) - len(cameras)
+    return CameraProtocol(dataset, scene, image_dir, cameras, training_views)
 
 def read_record(stream, fmt):
     size = struct.calcsize("<" + fmt)

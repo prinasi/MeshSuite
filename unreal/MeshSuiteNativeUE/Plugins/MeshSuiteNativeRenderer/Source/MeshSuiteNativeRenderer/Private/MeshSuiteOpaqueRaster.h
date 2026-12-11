@@ -117,7 +117,7 @@ static int32 RenderOpaqueRasterView(const FString& Output, const TSharedPtr<FJso
         AddOpaqueRasterFrame(Graph, FIntPoint(Width, Height), Background, AddDraw, ColorGPU, Resolve4x);
         Timer.End(Graph);
         Graph.Execute();
-        Commands.SubmitAndBlockUntilGPUIdle();
+        SubmitMeshSuiteWorkAndWait(Commands);
         Timer.Resolve(Commands);
     });
     FlushRenderingCommands();
@@ -132,7 +132,7 @@ static int32 RenderOpaqueRasterView(const FString& Output, const TSharedPtr<FJso
         FRHIGPUTextureReadback Readback(TEXT("MeshSuiteOpaqueColorReadback"));
         AddEnqueueCopyPass(Graph, &Readback, Graph.RegisterExternalTexture(ColorGPU));
         Graph.Execute();
-        Commands.SubmitAndBlockUntilGPUIdle();
+        SubmitMeshSuiteWorkAndWait(Commands);
         if (!Readback.IsReady()) return;
         int32 Pitch = 0, BufferHeight = 0;
         const auto* Pixels = static_cast<const uint8*>(Readback.Lock(Pitch, &BufferHeight));

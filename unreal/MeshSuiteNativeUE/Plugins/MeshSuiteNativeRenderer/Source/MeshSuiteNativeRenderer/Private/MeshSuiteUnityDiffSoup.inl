@@ -45,7 +45,7 @@ bool LoadUnityDiffSoup(const FString& ManifestPath, const TSharedPtr<FJsonObject
 {
     int32 Level = 0, Samples = 0;
     const auto Weights = MakeShared<FDiffSoupWeights, ESPMode::ThreadSafe>();
-    if (!LoadContinuousDiffSoupWeights(ManifestPath, Manifest, Count, Vertices, References, Level, Samples, *Weights))
+    if (!LoadContinuousDiffSoupWeights(ManifestPath, Manifest, Count, Vertices, References, Level, Samples, *Weights, true))
         return false;
 
     Draw = [Weights, Count, Level, Samples](FRDGBuilder& Graph, const FUnityRasterTargets& Targets,

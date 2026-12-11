@@ -1,6 +1,20 @@
 #pragma once
 #include "GPUSort.h"
 
+static int32 MeshEngineSortPassCount(uint32 Mask)
+{
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION == 4
+    // UE 5.4 does not export GetGPUSortPassCount to Editor plugins.
+    // Its SortGPUBuffers performs one pass for each active four-bit digit.
+    int32 PassCount = 0;
+    for (; Mask != 0; Mask >>= 4)
+        PassCount += (Mask & 0xf) != 0;
+    return PassCount;
+#else
+    return GetGPUSortPassCount(Mask);
+#endif
+}
+
 class FMeshRadixPrepareCS : public FGlobalShader
 {
     DECLARE_GLOBAL_SHADER(FMeshRadixPrepareCS);
@@ -51,7 +65,7 @@ struct FMeshRadixBuffers
 static int32 AddMeshEngineSort(FRDGBuilder& Graph,const FMeshRadixBuffers& Buffers,
     int32 Initial,uint32 Mask,uint32 Count)
 {
-    const int32 Expected=Initial^(GetGPUSortPassCount(Mask)&1);
+    const int32 Expected=Initial^(MeshEngineSortPassCount(Mask)&1);
     auto* P=Graph.AllocParameters<FMeshEngineRadixParameters>();
     P->Key0=Buffers.Keys[0]; P->Key1=Buffers.Keys[1]; P->Value0=Buffers.Values[0]; P->Value1=Buffers.Values[1];
     // The legacy engine sorter transitions its buffers internally. Restore

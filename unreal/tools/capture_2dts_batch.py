@@ -62,13 +62,16 @@ def main() -> None:
     print("Loading the native 2DTS model...", flush=True)
     adapter = build_adapter(options)
     runtime, _ = native_runtime(adapter, samples[0])
-    if runtime["sort_level"] != 0 or runtime["vertex_color"]:
-        parser.error("The validated UE path requires sort_level 0 and per-triangle SH")
+    allowed_sort_levels = (0, 2) if adapter.ste_threshold is not None else (0,)
+    if runtime["sort_level"] not in allowed_sort_levels or runtime["vertex_color"]:
+        parser.error("The validated UE path requires per-triangle SH and sort_level 0 (or 2 with ste_threshold)")
     print(f"Exporting shared weights to {staging}", flush=True)
     export_options = {}
     parameters = inspect.signature(export_triasset).parameters
     if "d2ts_gamma_rescale" in parameters:
         export_options["d2ts_gamma_rescale"] = bool(adapter.gamma_rescale)
+    if "d2ts_ste_threshold" in parameters and adapter.ste_threshold is not None:
+        export_options["d2ts_ste_threshold"] = float(adapter.ste_threshold)
     if "background_color" in parameters:
         export_options["background_color"] = adapter._bg_color_str
     package = export_triasset("2dts", checkpoint, staging / "model.triasset", **export_options)
@@ -76,11 +79,13 @@ def main() -> None:
     if manifest["source"]["checkpoint_sha256"] != before:
         raise RuntimeError(f"Checkpoint changed while exporting; partial inputs are at {staging}")
     rendering = manifest["rendering"]
-    if (rendering["primitive_count"] != runtime["primitive_count"] or
+    expected_source = rendering.get("source_primitive_count", rendering["primitive_count"])
+    if (expected_source != runtime["primitive_count"] or
             rendering["active_sh_degree"] != runtime["active_sh_degree"] or
             not math.isclose(rendering["gamma"], runtime["gamma"], rel_tol=1e-12)):
         raise RuntimeError(f"Export differs from the loaded model; partial inputs retained at {staging}")
-    (staging / "resolved_config.json").write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
+    resolved = {**config.to_dict(), "effective_dataset": dataset_options}
+    (staging / "resolved_config.json").write_text(json.dumps(resolved, indent=2), encoding="utf-8")
     shared_files = {path: sha256(path) for path in sorted(package.path.rglob("*")) if path.is_file()}
     shared_files[staging / "resolved_config.json"] = sha256(staging / "resolved_config.json")
     source_paths = (

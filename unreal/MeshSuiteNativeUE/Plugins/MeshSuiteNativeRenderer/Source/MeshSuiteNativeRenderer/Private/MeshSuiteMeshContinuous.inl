@@ -464,7 +464,13 @@ private:
             ENQUEUE_RENDER_COMMAND(MeshContinuousBackpressure)([Frame](FRHICommandListImmediate& Commands)
             {
                 if (Frame->Fence)
+                {
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION == 4
+                    SubmitMeshSuiteWorkAndWait(Commands);
+#else
                     Frame->Fence->Wait(Commands, Commands.GetGPUMask());
+#endif
+                }
             });
             FlushRenderingCommands();
             if (!Frame->Fence || !Frame->Fence->Poll())
@@ -506,7 +512,7 @@ private:
             FRHIGPUTextureReadback Copy(TEXT("MeshContinuousValidation"));
             AddEnqueueCopyPass(Graph, &Copy, Graph.RegisterExternalTexture(Last->Image));
             Graph.Execute();
-            Commands.SubmitAndBlockUntilGPUIdle();
+            SubmitMeshSuiteWorkAndWait(Commands);
             if (!Copy.IsReady())
                 return;
             int32 Pitch = 0, Height = 0;

@@ -1,6 +1,6 @@
 # Unreal Engine 部署与评估
 
-用已有的 MeshSuite checkpoint，在 **Linux + Vulkan** 上跑 Standard UE 和 Custom UE，输出画质指标及 FPS。下面以 Bonsai 的 MeshSplatting 为例。当前入口支持 Mip-NeRF 360 的九个场景和表中的四种方法。Tanks and Temples、NeRF-Synthetic 和 DTU 需要另行适配输入流程。
+用已有的 MeshSuite checkpoint，在 **Linux + Vulkan** 上跑 Standard UE 和 Custom UE，输出画质指标及 FPS。批跑入口覆盖 Mip-NeRF 360、Tanks and Temples 和 NeRF-Synthetic 的 2DTS、Triangle Splatting、MeshSplatting 和 DiffSoup。DTU 继续使用 MeshSuite 的几何评估流程。
 
 从 MeshSuite 仓库根目录执行命令，后续步骤会复用前面设置的变量。导出输入需要对应方法的 MeshSuite Python/CUDA 环境。运行已打包的 Player 需要支持 Vulkan 的 NVIDIA 驱动，准备输入和启动脚本需要 NumPy、Pillow。用普通用户运行 Player。
 
@@ -35,6 +35,43 @@ player="$build_dir/stage/Linux/MeshSuiteNativeUE.sh"
 ```
 
 项目已验证的路线是 **Windows 交叉打包 → Linux／RTX 4090／Vulkan 离屏运行**。Windows 打包命令见文末。上面的 Linux 本机打包命令尚未在本项目上完整实测。
+
+**UE 5.4.4 Linux 安装版**使用下面的 UAT 参数。本机已通过 C++ 编译、shader cook 和 Linux 打包。对照结果应记录 Player 的 Unreal 版本。
+
+```bash
+ue_root="$HOME/Downloads/UnReal"
+build_dir=$(mktemp -d "${TMPDIR:-/tmp}/msue54.XXXXXX")
+cp -a "$PWD/unreal/MeshSuiteNativeUE" "$build_dir/"
+project="$build_dir/MeshSuiteNativeUE/MeshSuiteNativeUE.uproject"
+
+env "UE-LocalDataCachePath=$build_dir/ddc" \
+  bash "$ue_root/Engine/Build/BatchFiles/RunUAT.sh" BuildCookRun \
+  -project="$project" -target=MeshSuiteNativeUE -platform=Linux \
+  -clientconfig=Development -build -cook -map=/Engine/Maps/Entry \
+  -stage -pak -iostore -stagingdirectory="$build_dir/stage" -unattended -nop4 -utf8output
+
+player="$build_dir/stage/Linux/MeshSuiteNativeUE.sh"
+```
+
+## 批量评估与 Unity 配对
+
+先列出匹配的配置和 checkpoint，再用 Bonsai 验证两种部署。命令中的 `python` 应具备 NumPy、Pillow、PyTorch 和 LPIPS‑VGG。每个原生导出器默认使用同一解释器，可为不同方法指定 `--method-python METHOD=/path/to/python`。
+
+```bash
+python unreal/tools/batch_deployment.py --dry-run --datasets mipnerf360 tandt nerf_synthetic
+
+python unreal/tools/batch_deployment.py --player "$player" \
+  --methods mesh-splatting --scenes bonsai --stages quality --view DSCF5565 \
+  --output-root outputs/unreal_smoke
+
+python unreal/tools/batch_deployment.py --player "$player" \
+  --methods mesh-splatting --scenes bonsai --compare-unity --resume \
+  --output-root outputs/unreal_deployment
+```
+
+去掉 `--methods` 和 `--scenes` 后默认跑完整 Mip-NeRF 360。用 `--datasets mipnerf360 tandt nerf_synthetic` 扩展到全部三个数据集。Tanks and Temples 使用和 Unity 一致的 COLMAP 1-in-8 测试划分。NeRF-Synthetic 复用 Unity 相机重放生成器和官方完整测试集。CUDA 导出器可用 `--cuda-device`，UE Player 可用 `--graphics-adapter`，两个索引应根据各自设备枚举确认。`--prepare-only` 会导出 CUDA 参考和准备 Standard job。
+
+`deployment_metrics.csv` 记录各场景、部署的指标和运行路径。`--compare-unity` 校验已有 Unity capture 的 checkpoint、部署类型、MSAA 和完整视角集合，用同一份 GT 与原生 CUDA 图重新评分。DiffSoup Standard 的配对还要求烘焙 atlas 的资产清单哈希一致。`deployment_gaps.csv` 记录每个场景的 Custom − Standard 画质差及 UE − Unity 的差值，`deployment_gap_means.csv` 记录相应的场景均值和参与计算的场景数。UE FPS 使用当前 Player 实测，跨引擎 FPS 对照应在同一 GPU、Vulkan 和窗口条件下重跑两边。
 
 ## 2. 从 checkpoint 导出 UE 输入
 
@@ -123,6 +160,8 @@ python unreal/tools/run_deployment.py "${common[@]}" \
 每种部署独立启动 3 次 Player，取首、中、尾 3 个测试视角。每视角预热 60 帧，采样 180 帧。每次合并三个视角的帧间隔，再取三次运行的 P50 中位数，计算 `1000 / P50 ms`。计时期间关闭 VSync 和帧率上限，图像回读和写盘在计时之外。
 
 结果写入 `benchmark_summary.json`。记录 **`p50_fps`、`p90_fps`** 和每次运行的 **`wall_fps_including_view_drain`**。最后一项计入视角结束时等待 GPU 完成的时间。用 `--fps-pacing bounded` 可复跑两帧限制的对照组，省略 `--fps-pacing` 时也会进入该模式。可从结果中的 `frame_pacing` 区分两组。
+
+UE 5.4.4 的 RHI 用等待 GPU 空闲来完成同步。使用 `--fps-pacing engine` 时，同步发生在每个测速视角的帧间隔采集完成后。
 
 论文 Unity Player 使用窗口模式，并用 `Time.unscaledDeltaTime` 采集帧间隔。UE 离屏模式用 `OnBeginFrame` 墙钟。需要验证窗口模式时，加 `--fps-windowed` 并保留 `--fps-pacing engine`，UE 会在 viewport tick 读取引擎帧时钟。窗口模式需要服务器具备可访问的图形会话。AutoDL 已验证离屏，窗口初始化在该实例上因缺少图形会话失败。比较两边 FPS 时请注明 GPU、图形 API、窗口条件和帧调度设置。[Unity 采样代码](../unity/Assets/MeshSuite/Scripts/ColmapBatchCapture.cs) · [Unity 汇总代码](../tools/format_unity_metrics_report.py)
 

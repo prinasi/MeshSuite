@@ -26,7 +26,8 @@ def within(root: Path, relative: str, boundary: Path | None = None) -> Path:
 
 def validate_inputs(root: Path, *, package_root: Path | None = None,
                     verified_files: dict[Path, str] | None = None,
-                    checked_models: set[Path] | None = None) -> dict:
+                    checked_models: set[Path] | None = None,
+                    allow_flipped_output: bool = False) -> dict:
     boundary = package_root or root
     verified_files = {} if verified_files is None else verified_files
     checked_models = set() if checked_models is None else checked_models
@@ -34,7 +35,8 @@ def validate_inputs(root: Path, *, package_root: Path | None = None,
     method = reference.get("method")
     if method == "diffsoup":
         return validate_diffsoup_inputs(root, package_root=boundary,
-            verified_files=verified_files, checked_models=checked_models)
+            verified_files=verified_files, checked_models=checked_models,
+            allow_flipped_output=allow_flipped_output)
     mesh = method == "mesh-splatting"
     d2ts = method == "2dts"
     if reference.get("schema_version") != 1 or method not in ("triangle-splatting", "mesh-splatting", "2dts", "diffsoup"):
@@ -100,9 +102,12 @@ def validate_inputs(root: Path, *, package_root: Path | None = None,
     }
     if d2ts:
         runtime = reference["native_runtime"]
-        if runtime["sort_level"] != 0 or runtime["vertex_color"] or runtime["render_scaling"] != 1:
-            raise ValueError("This 2DTS prototype requires sort_level 0, per-triangle SH and render scaling 1")
-        if runtime["primitive_count"] != count or runtime["active_sh_degree"] != degree:
+        is_solid = bool(manifest["rendering"].get("terminal_solid_eligible"))
+        allowed_sort_levels = (0, 2) if is_solid else (0,)
+        if runtime["sort_level"] not in allowed_sort_levels or runtime["vertex_color"] or runtime["render_scaling"] != 1:
+            raise ValueError("This 2DTS prototype requires per-triangle SH, render scaling 1, and sort_level 0 (or 2 for solid)")
+        expected_source = manifest["rendering"].get("source_primitive_count", count)
+        if runtime["primitive_count"] != expected_source or runtime["active_sh_degree"] != degree:
             raise ValueError("2DTS runtime and exported counts/SH degree differ")
         gamma = runtime["gamma"]
         if not math.isfinite(gamma) or gamma <= 0 or not math.isclose(gamma, manifest["rendering"]["gamma"], rel_tol=1e-7):
@@ -206,7 +211,8 @@ def validate_batch(root: Path) -> list[tuple[dict, dict]]:
         names.add(view["view"])
         if sha256(directory / "reference.json") != view["reference_sha256"]:
             raise ValueError(f"Reference manifest checksum mismatch: {view['view']}")
-        reference = validate_inputs(directory, package_root=root, verified_files=files, checked_models=models)
+        reference = validate_inputs(directory, package_root=root, verified_files=files,
+                                    checked_models=models, allow_flipped_output=True)
         if (reference["method"] != batch["method"] or reference["view"] != view["view"] or
                 reference["checkpoint_sha256"] != batch["checkpoint_sha256"]):
             raise ValueError("Batch reference identity mismatch")
@@ -226,7 +232,8 @@ def validate_batch(root: Path) -> list[tuple[dict, dict]]:
         print(f"[{index+1:02d}/{len(views):02d}] Inputs verified: {reference['view']}", flush=True)
     return references
 
-def validate_diffsoup_inputs(root, *, package_root=None, verified_files=None, checked_models=None):
+def validate_diffsoup_inputs(root, *, package_root=None, verified_files=None, checked_models=None,
+                             allow_flipped_output=False):
     import numpy as np
 
     boundary = package_root or root
@@ -244,7 +251,9 @@ def validate_diffsoup_inputs(root, *, package_root=None, verified_files=None, ch
     vertices, level = runtime["vertex_count"], runtime["level"]
     if not isinstance(vertices, int) or vertices <= 0 or not isinstance(level, int) or not 0 <= level <= 8:
         raise ValueError("Invalid DiffSoup vertex count or lattice level")
-    if (runtime["stochastic"] is not False or runtime["output_y_flipped"] is not False or
+    output_y_flipped = runtime["output_y_flipped"]
+    if (runtime["stochastic"] is not False or not isinstance(output_y_flipped, bool) or
+            (output_y_flipped and not allow_flipped_output) or
             runtime["alpha_threshold"] != 0.5 or runtime["feature_dim"] != 7 or
             runtime["mlp_input_dim"] != 16 or runtime["primitive_count"] != count):
         raise ValueError("This DiffSoup prototype requires unflipped deterministic rasterization, 7 features and a 16-input ColorMLP")
