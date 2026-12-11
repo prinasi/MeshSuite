@@ -4,10 +4,11 @@ enum class EUnitySplatGeometry : uint32
 {
     Triangle,
     D2TS,
-    Mesh
+    Mesh,
+    D2TSSolid
 };
 
-class FUnitySplatGeometry : SHADER_PERMUTATION_INT("UNITY_GEOMETRY", 3);
+class FUnitySplatGeometry : SHADER_PERMUTATION_INT("UNITY_GEOMETRY", 4);
 
 class FUnitySplatVS : public FGlobalShader
 {
@@ -88,6 +89,7 @@ public:
     {
         const FString Root = FPaths::GetPath(Path);
         const bool bMesh = Geometry == EUnitySplatGeometry::Mesh;
+        const bool bSolid = bMesh || Geometry == EUnitySplatGeometry::D2TSSolid;
         const int32 ColorCount = bMesh ? Vertices : Faces;
         const auto IndexInfo = Manifest->GetObjectField(TEXT("buffers"))->GetObjectField(TEXT("indices"));
         if (!ReadFloatBuffer(Root, Manifest, TEXT("positions"), int64(Vertices) * 3, Positions) ||
@@ -97,7 +99,7 @@ public:
             !FFileHelper::LoadFileToArray(Indices, *FPaths::Combine(Root, IndexInfo->GetStringField(TEXT("file")))) ||
             Indices.Num() != int64(Faces) * 3 * sizeof(uint32))
             return false;
-        if (!bMesh && !ReadFloatBuffer(Root, Manifest, TEXT("opacity_logits"), Faces, Opacity))
+        if (!bSolid && !ReadFloatBuffer(Root, Manifest, TEXT("opacity_logits"), Faces, Opacity))
             return false;
         if (Geometry == EUnitySplatGeometry::Triangle &&
             !ReadFloatBuffer(Root, Manifest, TEXT("sigma_logits"), Faces, Sigma))
@@ -105,14 +107,14 @@ public:
 
         const auto* FaceIndices = reinterpret_cast<const uint32*>(Indices.GetData());
         const auto* Points = reinterpret_cast<const FVector3f*>(Positions.GetData());
-        if (!bMesh)
+        if (!bSolid)
             Centroids.SetNumUninitialized(Faces);
         for (int32 Face = 0; Face < Faces; ++Face)
         {
             const uint32* I = FaceIndices + Face * 3;
             if (I[0] >= uint32(Vertices) || I[1] >= uint32(Vertices) || I[2] >= uint32(Vertices))
                 return false;
-            if (!bMesh)
+            if (!bSolid)
             {
                 Centroids[Face] = (Points[I[0]] + Points[I[1]] + Points[I[2]]) / 3.0f;
                 if (Centroids[Face].ContainsNaN())
@@ -179,16 +181,22 @@ bool LoadUnitySplats(const FString& Path, const TSharedPtr<FJsonObject>& Manifes
     {
         bool bTerminal = false;
         Settings->TryGetBoolField(TEXT("terminal_solid_eligible"), bTerminal);
-        if (bTerminal || !Settings->TryGetNumberField(TEXT("gamma"), Gamma) ||
+        if (!Settings->TryGetNumberField(TEXT("gamma"), Gamma) ||
             !Settings->TryGetNumberField(TEXT("gamma_vertex_rescale"), GammaVertexRescale) ||
             !FMath::IsFinite(Gamma) || Gamma <= 0 || !FMath::IsFinite(GammaVertexRescale) || GammaVertexRescale <= 0)
             return false;
+        if (bTerminal)
+        {
+            Geometry = EUnitySplatGeometry::D2TSSolid;
+            GammaVertexRescale *= FMath::Pow(2.0f * FMath::Loge(2.0f), 0.5f / Gamma);
+        }
     }
+    const bool bSolidD2TS = Geometry == EUnitySplatGeometry::D2TSSolid;
     const auto Asset = MakeShared<FUnitySplatAsset, ESPMode::ThreadSafe>();
     if (!Asset->Load(Path, Manifest, Faces, Vertices, Geometry))
         return false;
 
-    Draw = [Asset, Faces, Degree, Geometry, bMesh, Gamma, GammaVertexRescale](FRDGBuilder& Graph,
+    Draw = [Asset, Faces, Degree, Geometry, bMesh, bSolidD2TS, Gamma, GammaVertexRescale](FRDGBuilder& Graph,
         const FUnityRasterTargets& Targets, const FVector3f& Camera, const FVector3f& Forward,
         const FVector4f* ClipRows, FIntPoint& ActualSamples)
     {
@@ -209,7 +217,7 @@ bool LoadUnitySplats(const FString& Path, const TSharedPtr<FJsonObject>& Manifes
         V.Indices = ResidentFloats(Graph, TEXT("UnitySplatIndices"), Asset->Indices, Asset->GPUIndices);
         V.ShDC = ResidentFloats(Graph, TEXT("UnitySplatSHDC"), Asset->DC, Asset->GPUDC);
         V.ShRest = ResidentFloats(Graph, TEXT("UnitySplatSHRest"), Asset->Rest, Asset->GPURest);
-        if (!bMesh)
+        if (!bMesh && !bSolidD2TS)
         {
             V.TriangleOrder = Asset->OrderFor(Graph, Camera, Forward);
             V.Opacity = ResidentFloats(Graph, TEXT("UnitySplatOpacity"), Asset->Opacity, Asset->GPUOpacity);
@@ -243,8 +251,9 @@ bool LoadUnitySplats(const FString& Path, const TSharedPtr<FJsonObject>& Manifes
         }
         else
         {
-            const auto Mode = Geometry == EUnitySplatGeometry::Triangle ?
-                EMeshSuiteRasterMode::TriangleBlend : EMeshSuiteRasterMode::D2TSBlend;
+            const auto Mode = bSolidD2TS ? EMeshSuiteRasterMode::Opaque :
+                (Geometry == EUnitySplatGeometry::Triangle ?
+                    EMeshSuiteRasterMode::TriangleBlend : EMeshSuiteRasterMode::D2TSBlend);
             AddOpaqueRasterPass(Graph, Pass, Targets.Color, Targets.Depth, Faces, VS, PS, &Pass->Pixel,
                 Targets.Resolve, nullptr, 0, &ActualSamples, Mode);
         }

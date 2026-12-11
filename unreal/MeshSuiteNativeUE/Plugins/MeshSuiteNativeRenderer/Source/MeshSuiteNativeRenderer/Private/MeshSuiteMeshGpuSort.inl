@@ -141,7 +141,7 @@ static int32 RenderMeshGpuView(const FString& Output,const TSharedPtr<FJsonObjec
             (double(Entries)+(GNativeMeshDepthFirst ? Count : 0))*16 : 0);
         const uint32 TileMask=MeshRadixTileMask(GridX*GridY);
         GNativeFrame.ProfileValues.Add(TEXT("profile_radix_digit_passes"),Radix ?
-            GetGPUSortPassCount(0xffffffffu)+GetGPUSortPassCount(TileMask) : 0);
+            MeshEngineSortPassCount(0xffffffffu)+MeshEngineSortPassCount(TileMask) : 0);
         GNativeFrame.ProfileValues.Add(TEXT("profile_render_width"),Width);
         GNativeFrame.ProfileValues.Add(TEXT("profile_render_height"),Height);
     }
@@ -261,7 +261,7 @@ static int32 RenderMeshGpuView(const FString& Output,const TSharedPtr<FJsonObjec
             // Extraction keeps the image pass alive without transferring pixels to CPU.
             Graph.QueueBufferExtraction(LowImage,&FinalImageGPU);
             Graph.Execute();
-            Commands.SubmitAndBlockUntilGPUIdle();
+            SubmitMeshSuiteWorkAndWait(Commands);
             OK=FinalImageGPU.IsValid();
         }
         else

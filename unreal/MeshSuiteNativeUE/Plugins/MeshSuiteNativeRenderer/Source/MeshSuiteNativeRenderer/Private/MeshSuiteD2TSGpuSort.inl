@@ -126,7 +126,7 @@ static int32 RenderD2TSGpuView(const FString& Output,const TSharedPtr<FJsonObjec
             // Extraction keeps the image pass alive without transferring pixels to CPU.
             Graph.QueueBufferExtraction(ImageBuffer,&FinalImageGPU);
             Graph.Execute();
-            Commands.SubmitAndBlockUntilGPUIdle();
+            SubmitMeshSuiteWorkAndWait(Commands);
             OK=FinalImageGPU.IsValid();
         }
         else

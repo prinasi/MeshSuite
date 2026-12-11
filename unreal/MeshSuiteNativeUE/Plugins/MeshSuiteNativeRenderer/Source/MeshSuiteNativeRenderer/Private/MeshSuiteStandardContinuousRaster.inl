@@ -1,4 +1,6 @@
+#if !(ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION == 4)
 #include "RHIBufferInitializer.h"
+#endif
 #include "IImageWrapper.h"
 #include "IImageWrapperModule.h"
 #include "Modules/ModuleManager.h"
@@ -95,6 +97,22 @@ public:
         const bool bBaked = !UVs.IsEmpty();
         if (!Indices)
         {
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION == 4
+            FRHIResourceCreateInfo IndexInfo(TEXT("MeshSuiteStandardIndices"));
+            Indices = Commands.CreateIndexBuffer(sizeof(uint32), Weights.Indices.Num(), BUF_Static, IndexInfo);
+            void* IndexMemory = Commands.LockBuffer(Indices, 0, Weights.Indices.Num(), RLM_WriteOnly);
+            FMemory::Memcpy(IndexMemory, Weights.Indices.GetData(), Weights.Indices.Num());
+            Commands.UnlockBuffer(Indices);
+            auto UploadVertexStream = [&Commands](const TCHAR* Name, const TArray<uint8>& Data)
+            {
+                FRHIResourceCreateInfo Info(Name);
+                FBufferRHIRef Buffer = Commands.CreateVertexBuffer(Data.Num(), BUF_Static, Info);
+                void* Memory = Commands.LockBuffer(Buffer, 0, Data.Num(), RLM_WriteOnly);
+                FMemory::Memcpy(Memory, Data.GetData(), Data.Num());
+                Commands.UnlockBuffer(Buffer);
+                return Buffer;
+            };
+#else
             const auto Desc = FRHIBufferCreateDesc::CreateIndex<uint32>(TEXT("MeshSuiteStandardIndices"), Count * 3)
                 .AddUsage(EBufferUsageFlags::Static).DetermineInitialState().SetInitActionInitializer();
             TRHIBufferInitializer<uint32> Initializer = Commands.CreateBufferInitializer(Desc);
@@ -108,6 +126,7 @@ public:
                 Upload.WriteData(Data.GetData(), Data.Num());
                 return Upload.Finalize();
             };
+#endif
             Streams.Position = UploadVertexStream(TEXT("MeshSuiteStandardPositions"), Weights.Positions);
             Streams.Attribute = bBaked ? UploadVertexStream(TEXT("DiffSoupUVs"), UVs) :
                 UploadVertexStream(TEXT("MeshSuiteStandardColors"), Colors);

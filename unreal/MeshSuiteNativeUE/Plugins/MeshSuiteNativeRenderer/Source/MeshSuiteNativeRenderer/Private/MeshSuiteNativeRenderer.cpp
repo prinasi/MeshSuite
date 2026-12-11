@@ -4,6 +4,7 @@
 #include "Misc/CoreDelegates.h"
 #include "Misc/Parse.h"
 #include "Modules/ModuleManager.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "ShaderCore.h"
 
 void StartMeshSuiteContinuous();
@@ -19,7 +20,13 @@ public:
             TEXT("/MeshSuiteNative"),
             FPaths::Combine(Plugin->GetBaseDir(), TEXT("Shaders")));
         if (FParse::Param(FCommandLine::Get(), TEXT("MeshSuiteContinuous")))
+        {
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION == 4
+            FCoreDelegates::OnPostEngineInit.AddStatic(&StartMeshSuiteContinuous);
+#else
             FCoreDelegates::GetOnPostEngineInit().AddStatic(&StartMeshSuiteContinuous);
+#endif
+        }
     }
 };
 

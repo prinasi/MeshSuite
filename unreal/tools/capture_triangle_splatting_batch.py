@@ -59,11 +59,14 @@ def main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.preparing-", dir=output.parent))
     print(f"Exporting shared weights to {staging}", flush=True)
-    package = export_triasset("triangle-splatting", checkpoint, staging / "model.triasset")
+    background = options.get("render_params", {}).get("bg_color")
+    package = export_triasset("triangle-splatting", checkpoint, staging / "model.triasset",
+                              background_color=background)
     manifest = json.loads(package.manifest_path.read_text(encoding="utf-8"))
     if manifest["source"]["checkpoint_sha256"] != before:
         raise RuntimeError(f"Checkpoint changed while exporting; partial inputs are at {staging}")
-    (staging / "resolved_config.json").write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
+    resolved = {**config.to_dict(), "effective_dataset": dataset_options}
+    (staging / "resolved_config.json").write_text(json.dumps(resolved, indent=2), encoding="utf-8")
     shared_files = {path: sha256(path) for path in sorted(package.path.rglob("*")) if path.is_file()}
     shared_files[staging / "resolved_config.json"] = sha256(staging / "resolved_config.json")
     source_hashes = {

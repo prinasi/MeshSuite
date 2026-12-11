@@ -78,7 +78,9 @@ def main() -> None:
         "alpha_upper_bound": 0.999,
     }
     print(f"Exporting shared weights to {staging}", flush=True)
-    package = export_triasset("mesh-splatting", checkpoint, staging / "model.triasset", mesh_opacity_floor=opacity_floor)
+    background = options.get("render_params", {}).get("bg_color")
+    package = export_triasset("mesh-splatting", checkpoint, staging / "model.triasset",
+                              mesh_opacity_floor=opacity_floor, background_color=background)
     manifest = json.loads(package.manifest_path.read_text(encoding="utf-8"))
     if manifest["source"]["checkpoint_sha256"] != before:
         raise RuntimeError(f"Checkpoint changed while exporting; partial inputs are at {staging}")
@@ -87,7 +89,8 @@ def main() -> None:
             rendering["primitive_count"] != runtime["primitive_count"] or
             not math.isclose(rendering["sigma"], sigma, rel_tol=1e-6, abs_tol=1e-12)):
         raise RuntimeError(f"Export differs from the loaded model; partial inputs retained at {staging}")
-    (staging / "resolved_config.json").write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
+    resolved = {**config.to_dict(), "effective_dataset": dataset_options}
+    (staging / "resolved_config.json").write_text(json.dumps(resolved, indent=2), encoding="utf-8")
     shared_files = {path: sha256(path) for path in sorted(package.path.rglob("*")) if path.is_file()}
     shared_files[staging / "resolved_config.json"] = sha256(staging / "resolved_config.json")
     source_hashes = {

@@ -83,6 +83,8 @@ struct VertexOutput
     float4 Position : SV_Position;
 #if UNITY_GEOMETRY == 2
     noperspective centroid float3 Color : TEXCOORD0;
+#elif UNITY_GEOMETRY == 3
+    nointerpolation float3 Color : TEXCOORD0;
 #else
     nointerpolation float3 Color : TEXCOORD0;
     nointerpolation float Opacity : TEXCOORD1;
@@ -99,7 +101,7 @@ struct VertexOutput
 VertexOutput UnitySplatVS(uint vertex : SV_VertexID)
 {
     uint corner = vertex % 3;
-#if UNITY_GEOMETRY == 2
+#if UNITY_GEOMETRY == 2 || UNITY_GEOMETRY == 3
     uint face = vertex / 3;
 #else
     uint face = TriangleOrder[vertex / 3];
@@ -119,6 +121,9 @@ VertexOutput UnitySplatVS(uint vertex : SV_VertexID)
     else
         output.Position.z = (centerClip.z / centerClip.w) * output.Position.w;
     output.Color = EvalSh(indices[corner], normalize(world - CameraPosition), ShDegree);
+#elif UNITY_GEOMETRY == 3
+    output.Position = Project(center + (world - center) * GammaVertexRescale);
+    output.Color = EvalSh(face, normalize(center - CameraPosition), ShDegree);
 #else
     output.Barycentric = corner == 0 ? float3(1,0,0) :
         (corner == 1 ? float3(0,1,0) : float3(0,0,1));
@@ -161,7 +166,7 @@ VertexOutput UnitySplatVS(uint vertex : SV_VertexID)
 
 float4 UnitySplatPS(VertexOutput input) : SV_Target0
 {
-#if UNITY_GEOMETRY == 2
+#if UNITY_GEOMETRY == 2 || UNITY_GEOMETRY == 3
     return float4(input.Color, 1);
 #elif UNITY_GEOMETRY == 0
     float3 scaled = input.Barycentric * input.EdgeScale;

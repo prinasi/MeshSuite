@@ -9,7 +9,7 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image
 
-from deployment_cameras import camera_rows, colmap_views
+from deployment_cameras import deployment_cameras
 from input_validation import load_json, validate_diffsoup_bake, within
 
 
@@ -63,18 +63,15 @@ def prepare_job(root, sparse, baked_asset):
     background = rendering["background_color"]
     if background not in {"black", "white"}:
         raise ValueError(f"Unsupported background: {background}")
-    targets = [(view["view"], within(root, view["directory"]) / "gt.png") for view in batch["views"]]
+    targets = {view["view"]: within(root, view["directory"]) / "gt.png" for view in batch["views"]}
     sizes = set()
-    for _, gt in targets:
+    for gt in targets.values():
         with Image.open(gt) as image:
             sizes.add(image.size)
     if len(sizes) != 1:
         raise ValueError("Expected a common GT image size")
     size = sizes.pop()
-    cameras = colmap_views(sparse, 1, 1, render_size=size)
-    held_out = list(camera_rows(cameras[::8], size))
-    if [camera["name"] for camera in held_out] != [name for name, _ in targets]:
-        raise ValueError("COLMAP held-out views differ from the reference batch")
+    protocol = deployment_cameras(load_json(root / "resolved_config.json"), sparse, method, size, targets)
 
     triangles = rendering["primitive_count"]
     job = {
@@ -82,13 +79,13 @@ def prepare_job(root, sparse, baked_asset):
         "colmap_sparse": str(sparse),
         "near": 0.01, "far": 300.0,
         "background_color": background,
-        "views": [{"name": name, "gt": str(gt), "clip_rows": camera["clip_rows"]}
-                  for (name, gt), camera in zip(targets, held_out)],
+        "views": [{"name": camera["name"], "gt": str(targets[camera["name"]]), "clip_rows": camera["clip_rows"]}
+                  for camera in protocol.cameras],
         "checkpoint_sha256": batch["checkpoint_sha256"],
         "triangle_count": triangles,
     }
     if baked_asset is not None:
-        job.update(asset=str(baked_asset), bake_training_views=len(cameras) - len(held_out))
+        job.update(asset=str(baked_asset), bake_training_views=protocol.training_views)
         validate_diffsoup_bake(job, model)
         return job, None
 

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import numpy as np
 from PIL import Image
-from deployment_cameras import camera_rows, colmap_views
+from deployment_cameras import deployment_cameras
 from input_validation import load_json, sha256, validate_batch, validate_diffsoup_bake, within
 
 CUSTOM_MODES = {
@@ -23,8 +23,6 @@ CUSTOM_MODES = {
     "mesh-splatting": "mesh_unity_centroid_4x",
     "diffsoup": "diffsoup_unity_raster",
 }
-OUTDOOR = {"bicycle", "flowers", "garden", "stump", "treehill"}
-INDOOR = {"bonsai", "counter", "kitchen", "room"}
 
 
 def encode_images(output, references, size):
@@ -124,6 +122,7 @@ def main():
     parser.add_argument("--deployment", choices=("standard", "custom"), default="custom")
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--player", type=Path)
+    parser.add_argument("--graphics-adapter", type=int, help="UE graphics adapter index")
     parser.add_argument("--stage", choices=("quality", "fps"), required=True)
     parser.add_argument("--view", action="append", help="Optional quality smoke-test view")
     parser.add_argument("--fps-pacing", choices=("bounded", "engine"),
@@ -134,10 +133,14 @@ def main():
     args = parser.parse_args()
     if not args.prepare_only and sys.platform not in {"win32", "linux"}:
         parser.error("The UE deployment player supports Windows and Linux")
+    if args.graphics_adapter is not None and args.graphics_adapter < 0:
+        parser.error("--graphics-adapter must be nonnegative")
     expected_rhi = "Vulkan" if sys.platform == "linux" else "D3D12"
     graphics_args = (["-vulkan", "-ini:Engine:[ConsoleVariables]:r.Vulkan.Depth24Bit=1"]
                      if expected_rhi == "Vulkan" else
                      ["-d3d12", "-ini:Engine:[ConsoleVariables]:r.D3D12.Depth24Bit=1"])
+    if args.graphics_adapter is not None:
+        graphics_args += [f"-graphicsadapter={args.graphics_adapter}"]
     quality = args.stage == "quality"
     if quality and (args.fps_pacing is not None or args.fps_windowed):
         parser.error("--fps-pacing and --fps-windowed require --stage fps")
@@ -161,12 +164,6 @@ def main():
         raise ValueError("This entry point does not support the requested method and deployment")
     model = within(root, batch["model"])
     config = load_json(root / "resolved_config.json")
-    dataset = config.get("effective_dataset", config.get("dataset", {}))
-    scene = dataset.get("scene") or Path(dataset["root"]).name
-    image_dir = "images_4" if method == "diffsoup" or scene in OUTDOOR else "images_2"
-    if (scene not in (OUTDOOR | INDOOR) or dataset.get("image_dir") != image_dir
-            or dataset.get("resolution") != 1):
-        raise ValueError(f"Expected the released Mip-NeRF 360 {image_dir} images for {scene} and {method}")
     size = (references[0][1]["width"], references[0][1]["height"])
     surface_args = [f"-ResX={size[0]}", f"-ResY={size[1]}", "-ForceRes"] if args.fps_windowed else ["-RenderOffscreen"]
     player_environment = None
@@ -174,7 +171,6 @@ def main():
         player_environment = os.environ.copy()
         if not player_environment.get("DISPLAY"):
             player_environment["DISPLAY"] = ":0"
-    names = [view["view"] for view, _ in references]
     if any((ref["width"], ref["height"]) != size for _, ref in references):
         raise ValueError("The held-out views must use one common resolution")
     sparse = args.colmap_sparse
@@ -190,15 +186,17 @@ def main():
             else:
                 parser.error("Pass --colmap-sparse for a Standard job without a recorded COLMAP source")
     sparse = sparse.resolve(strict=True)
-    all_cameras = colmap_views(sparse, 1, 1, render_size=size)
-    cameras = tuple(camera_rows(all_cameras[::8], size))
-    if [camera["name"] for camera in cameras] != names:
-        raise ValueError("COLMAP held-out views differ from the reference batch")
-    provenance = {"image_dir": image_dir, "batch_sha256": sha256(root / "batch.json"),
+    by_name = {view["view"]: (view, ref) for view, ref in references}
+    camera_protocol = deployment_cameras(config, sparse, method, size, by_name)
+    cameras = camera_protocol.cameras
+    names = [camera["name"] for camera in cameras]
+    references = [by_name[name] for name in names]
+    provenance = {"dataset": camera_protocol.dataset, "image_dir": camera_protocol.image_dir,
+                  "batch_sha256": sha256(root / "batch.json"),
                   "colmap_sha256": {name: sha256(sparse / name) for name in ("cameras.bin", "images.bin")}}
     if is_standard:
         validate_standard_job(standard_job, standard_settings, model, root, references, cameras,
-                              len(all_cameras) - len(cameras))
+                              camera_protocol.training_views)
 
     last = len(references) - 1
     if quality:
@@ -293,12 +291,14 @@ def main():
         p50 = median(run["p50_ms"] for run in runs)
         p90 = median(run["p90_ms"] for run in runs)
         protocol = receipt[0][0]
-        summary = {"scene": scene, "method": method, "deployment": args.deployment,
+        summary = {"dataset": camera_protocol.dataset, "scene": camera_protocol.scene, "method": method,
+                   "deployment": args.deployment,
                    "measurement_kind": "standalone UE continuous wall-clock frame intervals",
                    "render_mode": receipt[0][0]["render_mode"], "render_scaling": receipt[0][0]["render_scaling"],
                    "checkpoint_sha256": batch["checkpoint_sha256"], "resolution": size,
                    "input_provenance": provenance, "outer_targets": "persistent_per_player",
                    "views": [v["view"] for v, _ in selected], "gpu_adapter": adapter, "rhi": rhi,
+                   "requested_adapter_index": args.graphics_adapter,
                    "render_target": "rgba8_unorm", "msaa_samples": 2, "depth_target": protocol["depth_target"],
                    "frame_pacing": protocol["frame_pacing"], "max_frames_in_flight": protocol.get("max_frames_in_flight"),
                    "launch_surface": launch_surface,

@@ -9,6 +9,7 @@
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "RHIGPUReadback.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -86,13 +87,22 @@ inline FRDGBufferSRVRef UploadFloats(FRDGBuilder& Graph, const TCHAR* Name, cons
     return Graph.CreateSRV(Buffer);
 }
 
+inline void SubmitMeshSuiteWorkAndWait(FRHICommandListImmediate& Commands)
+{
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION == 4
+    Commands.BlockUntilGPUIdle();
+#else
+    Commands.SubmitAndBlockUntilGPUIdle();
+#endif
+}
+
 inline bool ReadbackBuffer(FRHICommandListImmediate& Commands, FRDGBuilder& Graph,
                     FRDGBufferRef Buffer, uint32 Bytes, TArray<uint8>& Data)
 {
     FRHIGPUBufferReadback Readback(TEXT("MeshSuiteReadback"));
     AddEnqueueCopyPass(Graph, &Readback, Buffer, Bytes);
     Graph.Execute();
-    Commands.SubmitAndBlockUntilGPUIdle();
+    SubmitMeshSuiteWorkAndWait(Commands);
     if (!Readback.IsReady())
     {
         UE_LOG(LogMeshSuiteNative, Error, TEXT("GPU readback did not become ready"));
