@@ -25,6 +25,18 @@ CUSTOM_MODES = {
 }
 
 
+def fps_scene_args(quality):
+    # MeshSuite submits its own RDG. RenderOffscreen alone still draws the Entry world.
+    return [] if quality else ["-ExecCmds=ShowFlag.Rendering 0"]
+
+
+def verify_scene_disabled(log):
+    # Check the applied value, not just the echoed command line.
+    if not any(line.rstrip().endswith(']ShowFlag.Rendering = "0"')
+               for line in log.read_text(encoding="utf-8", errors="replace").splitlines()):
+        raise RuntimeError(f"UE did not confirm ShowFlag.Rendering 0. Inspect {log}")
+
+
 def encode_images(output, references, size):
     width, height = size
     rendered = output / "renders"
@@ -242,7 +254,7 @@ def main():
 
         log = run / "unreal.log"
         command = [str(args.player.resolve()), "-MeshSuiteContinuous", f"-MeshSuiteContinuousJob={job}",
-                   *graphics_args, *surface_args, "-windowed", "-novsync", "-unattended",
+                   *graphics_args, *surface_args, *fps_scene_args(quality), "-windowed", "-novsync", "-unattended",
                    "-nosplash", "-nosound", f"-abslog={log}"]
         print(f"Launching run {i+1}/{repeat}. Log: {log}", flush=True)
         try:
@@ -262,6 +274,8 @@ def main():
                                    engine_managed_timing=engine_managed_timing, launch_surface=launch_surface)
         if quality:
             encode_images(capture, selected, size)
+        else:
+            verify_scene_disabled(log)
         receipt.append((raw, durations))
 
     if args.prepare_only:
@@ -303,6 +317,7 @@ def main():
                    "frame_pacing": protocol["frame_pacing"], "max_frames_in_flight": protocol.get("max_frames_in_flight"),
                    "launch_surface": launch_surface,
                    "frame_time_source": protocol["frame_time_source"],
+                   "default_scene_rendering": False,
                    "image_readback": False,
                    "warmup_per_view": warmup, "iterations_per_view": iterations, "runs": runs,
                    "p50_ms": p50, "p90_ms": p90,

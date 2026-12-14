@@ -19,6 +19,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import batch_deployment  # noqa: E402
 import input_validation  # noqa: E402
+import run_deployment  # noqa: E402
 import summarize_unreal_comparison  # noqa: E402
 
 
@@ -27,6 +28,27 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 class UnrealBatchDeploymentTests(unittest.TestCase):
+    def test_disable_default_scene_only_for_fps(self) -> None:
+        self.assertEqual(run_deployment.fps_scene_args(True), [])
+        self.assertEqual(run_deployment.fps_scene_args(False), ["-ExecCmds=ShowFlag.Rendering 0"])
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "unreal.log"
+            log.write_text('LogInit: Command Line: -ExecCmds=ShowFlag.Rendering 0\n[  0]ShowFlag.Rendering = "1"\n')
+            with self.assertRaises(RuntimeError):
+                run_deployment.verify_scene_disabled(log)
+            log.write_text('[2026.12.14-19.37.26:662][  0]ShowFlag.Rendering = "0"\r\n')
+            run_deployment.verify_scene_disabled(log)
+
+    def test_fps_pair_requires_consistent_scene_rendering(self) -> None:
+        key = ("mipnerf360", "bonsai", "2dts", "sha")
+        standard = dict(mtime=1, frame_pacing="engine_managed", launch_surface="offscreen")
+        custom = dict(standard, default_scene_rendering=False)
+        candidates = {(*key, "standard"): [standard], (*key, "custom"): [custom]}
+        match = summarize_unreal_comparison._match_fps_pair
+        self.assertIsNone(match(candidates, *key[:3], {"checkpoint_sha256": "sha"}))
+        standard["default_scene_rendering"] = False
+        self.assertEqual(match(candidates, *key[:3], {"checkpoint_sha256": "sha"}), (standard, custom))
+
     def _write_unity_dir(
         self,
         out_dir: Path,

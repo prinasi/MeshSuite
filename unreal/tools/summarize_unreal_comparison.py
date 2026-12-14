@@ -64,6 +64,7 @@ PAIRED_COLUMNS = [
     "lpips_vgg_gap_ue_minus_unity",
     "ue_standard_capture",
     "ue_custom_capture",
+    "ue_fps_default_scene_rendering",
     "ue_standard_offscreen_p50_fps",
     "ue_custom_offscreen_p50_fps",
     "unity_standard_p50_fps",
@@ -105,6 +106,7 @@ UE_COLUMNS = [
     "ue_fps_requested_adapter_index",
     "ue_fps_launch_surface",
     "ue_fps_frame_pacing",
+    "ue_fps_default_scene_rendering",
     "unity_status",
     "unity_standard_psnr",
     "unity_custom_psnr",
@@ -381,6 +383,7 @@ def _load_fps_receipt(done_path: Path, method: str) -> dict | None:
         "requested_adapter_index": summary.get("requested_adapter_index"),
         "launch_surface": summary.get("launch_surface"),
         "frame_pacing": summary.get("frame_pacing"),
+        "default_scene_rendering": summary.get("default_scene_rendering"),
         "views": summary.get("views", []),
         "resolution": summary.get("resolution"),
         "mtime": done_path.stat().st_mtime,
@@ -398,7 +401,8 @@ def _match_fps_pair(
     expected_views = _profile_views(quality["view_names"]) if method == "mesh-splatting" else None
     std_fps = sorted(fps_candidates.get((dataset, scene, method, ckpt, "standard"), []), key=lambda x: x["mtime"])
     cst_fps = sorted(fps_candidates.get((dataset, scene, method, ckpt, "custom"), []), key=lambda x: x["mtime"])
-    cond_keys = ("gpu_adapter", "rhi", "requested_adapter_index", "launch_surface", "frame_pacing", "views", "resolution")
+    cond_keys = ("gpu_adapter", "rhi", "requested_adapter_index", "launch_surface", "frame_pacing",
+                 "default_scene_rendering", "views", "resolution")
     for preferred_pacing in ("engine_managed", None):
         for sf in reversed(std_fps):
             if sf.get("launch_surface") != "offscreen":
@@ -514,6 +518,7 @@ def collect_paired_rows(roots: list[Path], ckpt_cache: dict[str, str] | None = N
         row["ue_custom_capture"] = cp["quality_output"]
 
         fps_pair = _match_fps_pair(fps_candidates, dataset, scene, method, std)
+        row["ue_fps_default_scene_rendering"] = fps_pair[0]["default_scene_rendering"] if fps_pair else ""
         ue_std_fps = fps_pair[0]["p50_fps"] if fps_pair else ""
         ue_cst_fps = fps_pair[1]["p50_fps"] if fps_pair else ""
         row["ue_standard_offscreen_p50_fps"] = ue_std_fps
@@ -582,6 +587,7 @@ def collect_ue_rows(roots: list[Path], ckpt_cache: dict[str, str] | None = None)
             "ue_fps_requested_adapter_index": fps_pair[0].get("requested_adapter_index", "") if fps_pair else "",
             "ue_fps_launch_surface": fps_pair[0].get("launch_surface", "") if fps_pair else "",
             "ue_fps_frame_pacing": fps_pair[0].get("frame_pacing", "") if fps_pair else "",
+            "ue_fps_default_scene_rendering": fps_pair[0]["default_scene_rendering"] if fps_pair else "",
             "unity_status": unity_status,
             "unity_standard_psnr": sp["unity_psnr"] if unity_paired else "",
             "unity_custom_psnr": cp["unity_psnr"] if unity_paired else "",
