@@ -159,6 +159,8 @@ python unreal/tools/run_deployment.py "${common[@]}" \
 
 每种部署独立启动 3 次 Player，取首、中、尾 3 个测试视角。每视角预热 60 帧，采样 180 帧。每次合并三个视角的帧间隔，再取三次运行的 P50 中位数，计算 `1000 / P50 ms`。计时期间关闭 VSync 和帧率上限，图像回读和写盘在计时之外。
 
+FPS 阶段自动传入 `-ExecCmds="ShowFlag.Rendering 0"`，跳过 UE 默认世界的延迟渲染。仅使用 `-RenderOffscreen` 仍会渲染默认视口。MeshSuite 在独立的 RDG 中绘制目标纹理，画质任务保持原配置。Runner 会检查每次运行的 UE 日志，确认设置生效后才写入 `default_scene_rendering: false`。请使用能输出该控制台变量回执的 Development Player。汇总表中 `ue_fps_default_scene_rendering` 为空的旧记录未验证该设置，不能与新记录组成 Standard / Custom 对。
+
 结果写入 `benchmark_summary.json`。记录 **`p50_fps`、`p90_fps`** 和每次运行的 **`wall_fps_including_view_drain`**。最后一项计入视角结束时等待 GPU 完成的时间。用 `--fps-pacing bounded` 可复跑两帧限制的对照组，省略 `--fps-pacing` 时也会进入该模式。可从结果中的 `frame_pacing` 区分两组。
 
 UE 5.4.4 的 RHI 用等待 GPU 空闲来完成同步。使用 `--fps-pacing engine` 时，同步发生在每个测速视角的帧间隔采集完成后。
