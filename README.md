@@ -501,11 +501,14 @@ extension builds entirely.
 
 ## Engine Deployment
 
-The engine projects live in parallel at [`unity/`](unity/) and [`unreal/`](unreal/).
+The engine deployments live in parallel at [`unity/`](unity/), [`unreal/`](unreal/),
+and [`blender/`](blender/).
 The [Unreal Engine evaluation guide](unreal/README.md) covers Standard and Custom
 deployment on Mip-NeRF 360, Tanks and Temples, and NeRF-Synthetic for 2DTS,
 Triangle Splatting, MeshSplatting and DiffSoup. The batch runner collects Vulkan
 Player results and can re-score existing Unity captures against the same references.
+The [Blender evaluation guide](blender/README.md) covers Standard and Custom
+Mip-NeRF 360 deployment, image scoring and FPS measurement on Linux with Vulkan.
 
 ## Unity-native Evaluation
 
