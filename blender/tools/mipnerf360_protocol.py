@@ -32,11 +32,25 @@ def verify_config(input_dir, scene, method):
     effective = config.get("effective_dataset", source)
     root = PurePosixPath(str(effective["root"]).replace("\\", "/"))
     expected = image_dir_for(scene, method)
-    if (source.get("name", "mipnerf360") != "mipnerf360" or (source.get("scene") or root.name) != scene
-            or effective.get("image_dir") != expected or effective.get("resolution") != 1
-            or effective.get("eval_every", 8) != 8 or effective.get("split", "test") != "test"):
+    dataset = source.get("name", "mipnerf360")
+    if dataset != "mipnerf360":
+        expected = effective.get("image_dir", "images")
+    if (dataset not in {"mipnerf360", "tandt", "nerf_synthetic"} or (source.get("scene") or root.name) != scene
+            or effective.get("image_dir", "images") != expected or effective.get("resolution") != 1
+            or (dataset != "nerf_synthetic" and effective.get("eval_every", 8) != 8)
+            or effective.get("split", "test") != "test"):
         raise ValueError(f"Expected {scene}/{method}, stored {expected}, and COLMAP 1-in-8 test split in {path}")
     return expected
+
+
+def verified_camera_job(path, batch, size):
+    job = load_json(path)
+    views = job["views"]
+    if ([job["width"], job["height"]] != list(size)
+            or job["checkpoint_sha256"] != batch["checkpoint_sha256"]
+            or sorted(view["name"] for view in views) != sorted(view["view"] for view in batch["views"])):
+        raise ValueError(f"Camera job does not match the reference batch: {path}")
+    return job
 
 
 def within(root, relative):

@@ -1,12 +1,15 @@
 """Render all held-out views or time the first, middle and last views."""
 
 import argparse
+import errno
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from statistics import median, quantiles
 import struct
+import subprocess
 import sys
 from time import perf_counter_ns
 import zlib
@@ -18,7 +21,7 @@ from render_mesh_view import (
     prepare_vertex_sh_storage, upload_storage,
     read_json, read_rgba,
 )
-from mipnerf360_protocol import METHODS, SCENE_VIEWS, verify_config, within
+from mipnerf360_protocol import METHODS, SCENE_VIEWS, verified_camera_job, verify_config, within
 PNG_SOURCES = {"gt": "gt.png", "native": "native_rgb.png"}
 
 
@@ -50,24 +53,42 @@ def close_benchmark_window():
     return None
 
 
+def audit_nvidia_adapter(expected):
+    listing = subprocess.check_output(
+        ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"],
+        text=True,
+    )
+    adapters = set()
+    for line in listing.splitlines():
+        adapter, pid = (field.strip() for field in line.split(","))
+        if pid == str(os.getpid()):
+            adapters.add(adapter)
+    if adapters != {expected}:
+        raise RuntimeError(f"This Blender process appeared on NVIDIA adapters {sorted(adapters)}, expected {expected}")
+    return expected
+
+
 def main():
     started = perf_counter_ns()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--sparse", type=Path, required=True)
+    camera_source = parser.add_mutually_exclusive_group(required=True)
+    camera_source.add_argument("--sparse", type=Path)
+    camera_source.add_argument("--camera-job", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--method", choices=METHODS, default="mesh-splatting")
-    parser.add_argument("--scene", choices=SCENE_VIEWS,
-                        help="Enable the full Mip-NeRF 360 deployment input protocol")
+    parser.add_argument("--scene", help="Enable the MeshSuite deployment input protocol")
     parser.add_argument("--deployment", choices=("standard", "custom"), help="Measure FPS for this deployment")
     parser.add_argument("--view", help="Capture one held-out view for a quality smoke test")
     parser.add_argument("--expected-gpu", help="Require this substring in the Vulkan renderer name")
+    parser.add_argument("--expected-gpu-uuid", help="Verify the NVIDIA adapter after timing")
     parser.add_argument("--fps-color-format", choices=("RGBA8", "RGBA32F"), default="RGBA8")
     parser.add_argument("--fps-first-view-only", action="store_true")
     parser.add_argument("--viewport-fps", action="store_true", help="Time Blender window redraw and swap")
     parser.add_argument("--viewport-quality", action="store_true", help="Capture all views using the viewport FPS render target")
     parser.add_argument("--match-viewport-size", action="store_true", help="Require presentation at the evaluation resolution")
     parser.add_argument("--meshsuite-protocol", action="store_true")
+    parser.add_argument("--no-native-reference", action="store_true")
     parser.add_argument("--profile-render-stages", action="store_true",
                         help="Report stage timings separately from the windowed FPS benchmark")
     parser.add_argument("--mesh-sh-stage", choices=("vertex", "compute"), default="compute")
@@ -91,6 +112,7 @@ def main():
     parser.add_argument("--iterations", type=int, default=180)
     parser.add_argument("--fixture", action="store_true")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
+    png_sources = {"gt": "gt.png"} if args.no_native_reference else PNG_SOURCES
     if args.warmup < 1 or args.iterations < 2:
         parser.error("Use at least one warmup and two measured frames")
     if args.view and args.deployment:
@@ -171,8 +193,8 @@ def main():
     scene = args.scene or "bonsai"
     image_dir = verify_config(args.input, scene, args.method) if args.scene and not args.fixture else None
     config_hash = digest(args.input / "resolved_config.json") if image_dir else None
-    if not args.fixture and len(names) != SCENE_VIEWS[scene]:
-        raise ValueError(f"Expected {SCENE_VIEWS[scene]} held-out views for {scene}")
+    if not args.fixture and not args.camera_job and len(names) != SCENE_VIEWS.get(scene):
+        raise ValueError(f"Unexpected Mip-NeRF 360 test view count for {scene}")
 
     references_by_name = {}
     for item in views:
@@ -197,9 +219,28 @@ def main():
     terminal_d2ts = False
     scaling = SUPERSAMPLE if mesh_method else 1
     high_size = tuple(dimension * scaling for dimension in size)
-    colmap_hashes = {name: digest(args.sparse / name) for name in ("cameras.bin", "images.bin")}
-    all_colmap_cameras = colmap_views(args.sparse, 1, 1, render_size=size)
-    cameras = list(camera_rows(all_colmap_cameras[::8], size))
+    if args.camera_job:
+        job = verified_camera_job(args.camera_job, batch, size)
+        cameras = []
+        job_views = {view["name"]: view for view in job["views"]}
+        for name in names:
+            view = job_views[name]
+            rows = np.asarray(view["clip_rows"], dtype=np.float64).reshape(4, 4)
+            xyz = rows[[0, 1, 3], :3]
+            cameras.append({
+                "name": view["name"], "clip_rows": view["clip_rows"],
+                "camera_position": np.linalg.solve(xyz, -rows[[0, 1, 3], 3]).tolist(),
+                "camera_forward": (rows[3, :3] / np.linalg.norm(rows[3, :3])).tolist(),
+            })
+        camera_provenance = {"camera_job_sha256": digest(args.camera_job)}
+        training_view_count = job.get("bake_training_views")
+    else:
+        camera_provenance = {"colmap_sha256": {
+            name: digest(args.sparse / name) for name in ("cameras.bin", "images.bin")
+        }}
+        all_colmap_cameras = colmap_views(args.sparse, 1, 1, render_size=size)
+        cameras = list(camera_rows(all_colmap_cameras[::8], size))
+        training_view_count = len(all_colmap_cameras) - len(cameras)
     cameras_by_name = {camera["name"]: camera for camera in cameras}
     if set(cameras_by_name) != set(names):
         raise ValueError("Input batch and COLMAP have different held-out views")
@@ -213,7 +254,6 @@ def main():
             raise ValueError(f"{args.view} is not a held-out view of {scene}")
         selected = [args.view]
     references = [references_by_name[name] for name in selected]
-    training_view_count = len(all_colmap_cameras) - len(cameras)
 
     model = within(args.input, batch["model"])
     manifest = read_json(model)
@@ -410,11 +450,12 @@ def main():
         raise RuntimeError(f"Custom color format is {resolved.texture_color.format}, expected {target_format}")
 
     report = {
+        "pid": os.getpid(),
         "checkpoint_sha256": checkpoint, "batch_sha256": batch_hash, "resolution": size,
         "scene": scene, "method": args.method, "custom_render_scaling": scaling,
         "custom_sh_stage": (None if diff_method else
                             "vertex_and_compute" if compare_quality else f"{sh_stage}_shader"),
-        "colmap_sha256": colmap_hashes,
+        **camera_provenance,
         "custom_internal_resolution": high_size, "fixture": args.fixture, "gpu_backend": "VULKAN",
         "gpu_renderer": renderer, "blender": bpy.app.version_string, "host_platform": sys.platform,
         "default_scene_rendering": False, "msaa_samples": 1, "projection_device": "GPU",
@@ -424,7 +465,9 @@ def main():
         "meshsuite_protocol": args.meshsuite_protocol,
     }
     if image_dir:
-        report["input_provenance"] = {"dataset": "mipnerf360", "image_dir": image_dir,
+        config = read_json(args.input / "resolved_config.json")
+        report["input_provenance"] = {"dataset": config.get("config", config)["dataset"].get("name", "mipnerf360"),
+                                      "image_dir": image_dir,
                                       "resolved_config_sha256": config_hash}
     if args.aligned_diffsoup_buffers:
         report["custom_diffsoup_storage"] = "buffer"
@@ -474,7 +517,7 @@ def main():
                       render_profile_scope="Separate batches, CPU submission plus GPU completion; sort and batch setup are outside frame timing")
     args.output.mkdir(parents=True, exist_ok=False)
     if not args.deployment and not compare_quality:
-        for mode in (("standard", "custom", *PNG_SOURCES) if needs_standard else ("custom",)):
+        for mode in (("standard", "custom", *png_sources) if needs_standard else ("custom",)):
             (args.output / mode).mkdir()
 
     for index, (directory, ref) in enumerate(references, 1):
@@ -561,11 +604,19 @@ def main():
 
         images = {}
         if needs_standard:
-            for mode, filename in PNG_SOURCES.items():
-                content = (directory / filename).read_bytes()
-                if hashlib.sha256(content).hexdigest() != ref["files_sha256"][filename]:
-                    raise ValueError(f"Image checksum mismatch: {directory / filename}")
-                (args.output / mode / f"{name}.png").write_bytes(content)
+            for mode, filename in png_sources.items():
+                source = directory / filename
+                target = args.output / mode / f"{name}.png"
+                if digest(source) != ref["files_sha256"][filename]:
+                    raise ValueError(f"Image checksum mismatch: {source}")
+                if args.camera_job:
+                    try:
+                        os.link(source, target)
+                        continue
+                    except OSError as exc:
+                        if exc.errno != errno.EXDEV:
+                            raise
+                target.write_bytes(source.read_bytes())
             if args.viewport_quality:
                 viewport.redraw(draw_standard, standard_color, 1)
             else:
@@ -608,6 +659,8 @@ def main():
         report.update(timed_frames=len(times), timed_image_readback_per_frame=False,
                       submit_p50_ms=median(times), submit_p90_ms=quantiles(times, n=10, method="inclusive")[-1],
                       fps_including_drain=1000 * len(times) / duration)
+    if args.deployment and args.expected_gpu_uuid:
+        report["nvidia_gpu_uuid"] = audit_nvidia_adapter(args.expected_gpu_uuid)
     if compare_quality:
         comparisons = report["views"]
         report["quality_comparison"] = {

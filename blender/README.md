@@ -1,6 +1,6 @@
 # Blender 部署与评估
 
-用已有的 MeshSuite checkpoint，在 **Linux + Vulkan** 上跑 Mip-NeRF 360 的 Standard Blender 和 Custom Blender，输出画质指标和 FPS。支持 2DTS、Triangle Splatting、MeshSplatting 和 DiffSoup。
+用已有的 MeshSuite checkpoint，在 **Linux + Vulkan** 上跑 Standard Blender 和 Custom Blender，输出画质指标和 FPS。单场景入口支持 Mip-NeRF 360 的 2DTS、Triangle Splatting、MeshSplatting 和 DiffSoup。使用已归档的 UE 对照批次时，还能跑 Tanks and Temples、NeRF-Synthetic、triangle-splatting-game-engine 和 2dts-opaque。
 
 下面的命令在 **MeshSuite 仓库根目录**执行。先改示例中的 Blender、数据集和 checkpoint 路径，后面的命令会复用这些变量。
 
@@ -89,7 +89,7 @@ python -B blender/tools/run_deployment.py "${common[@]}" --stage fps
 
 计时包括空视口的重绘和窗口交换，每帧只提交一次 MeshSuite 绘制。结果留在离屏目标里，图像回读和写盘在计时之外。一次跑画质和窗口 FPS 可用 `--stage all`。
 
-Unity 和 UE 的测速脚本显式关闭了 VSync。Blender 窗口测速沿用默认的 Vulkan 交换设置，未显式关闭 VSync。
+Unity、UE 和 Blender 的窗口测速都显式关闭 VSync。
 
 **只有 SSH 时可以测离屏吞吐。** 这个数值计入每个视角结束时等待 GPU 完成的时间，报告时标为离屏吞吐。
 
@@ -98,6 +98,19 @@ python -B blender/tools/run_deployment.py "${common[@]}" --stage fps --fps-surfa
 ```
 
 两种测速都写 `benchmark_summary.json`，其中包含 GPU、Blender 版本、视角和测速模式。窗口模式的主指标是 `fps_viewport_p50`，离屏模式是 `fps_including_drain`。各轮测试也会保存测速样图。
+
+## 5. 复用 UE 对照批次
+
+已有 `outputs/unreal_comparison/ue_deployments.csv`，并保留对应的 UE 相机任务、GT 和 Unity 资产时，可直接运行批次。需要 Python 3.11 或更新版本。删除 `--scenes bonsai` 会执行参考表中的全部场景。
+
+```bash
+python -B blender/tools/benchmark_campaign.py \
+  --blender "$blender" --metrics-python /path/to/metrics/python \
+  --gpu 1 --scenes bonsai --output outputs/blender_benchmark
+python -B blender/tools/summarize_campaign.py --output outputs/blender_benchmark
+```
+
+GPU 编号由 Blender 的 `--gpu-device help` 和 `nvidia-smi` 核对。批次沿用 UE 的相机、分辨率和测试视角顺序。几何缓冲区来自相同 checkpoint 的 Unity TriAsset。结果记录实测的 Blender 画质、FPS 和每组 Custom − Standard 指标，并与已有的 UE 和 Unity 指标配对。测速前检查 CUDA 进程，测速期间每秒采样两张 GPU 的进程。通过进程检查后，批次写入 `fps/session.txt`，续跑会跳过这组结果。两个数据源使用的抗锯齿、深度缓冲和计时方式见报告。
 
 ## 各方法怎么画
 
@@ -112,4 +125,4 @@ python -B blender/tools/run_deployment.py "${common[@]}" --stage fps --fps-surfa
 
 ## 验收记录
 
-四种方法均在 **Linux／RTX 4090／Vulkan／Blender 5.3.1** 上通过 Standard、Custom 小样出图和短程离屏测速。与 Windows／RTX 5060 Ti／Vulkan 的同输入小样逐像素对照，8 张里有 6 张完全相同，另外两张合计只有 4 个像素相差一个 8 位色值。Linux 的真实场景画质和窗口 P50 FPS 待实测。
+四种方法均在 **Linux／RTX 4090／Vulkan／Blender 5.3.1** 上通过 Standard、Custom 小样出图和短程离屏测速。与 Windows／RTX 5060 Ti／Vulkan 的同输入小样逐像素对照，8 张里有 6 张完全相同，另外两张合计只有 4 个像素相差一个 8 位色值。Linux 的场景画质和离屏吞吐汇总在批次生成的 `blender_summary.md`。

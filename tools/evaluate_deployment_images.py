@@ -33,20 +33,23 @@ def psnr(prediction: np.ndarray, target: np.ndarray) -> float:
     return float("inf") if mse == 0.0 else -10.0 * math.log10(mse)
 
 
-def native_gaussian_ssim(prediction: np.ndarray, target: np.ndarray) -> float:
+def native_gaussian_ssim(prediction: np.ndarray, target: np.ndarray, device: str = "cpu") -> float:
     """Match the 11x11 Gaussian SSIM used by the native triangle methods."""
 
     import torch
     import torch.nn.functional as functional
 
-    x = torch.from_numpy(prediction).permute(2, 0, 1).unsqueeze(0)
-    y = torch.from_numpy(target).permute(2, 0, 1).unsqueeze(0)
+    x = torch.from_numpy(prediction).permute(2, 0, 1).unsqueeze(0).to(device)
+    y = torch.from_numpy(target).permute(2, 0, 1).unsqueeze(0).to(device)
     coordinates = torch.arange(11, dtype=x.dtype) - 5
     gaussian = torch.exp(-(coordinates**2) / (2.0 * 1.5**2))
     gaussian /= gaussian.sum()
-    window = torch.outer(gaussian, gaussian).reshape(1, 1, 11, 11).expand(3, 1, 11, 11)
+    window = torch.outer(gaussian, gaussian).reshape(1, 1, 11, 11).expand(3, 1, 11, 11).to(device)
 
     def smooth(value):
+        if value.is_cuda:
+            with torch.backends.cudnn.flags(allow_tf32=False):
+                return functional.conv2d(value, window, padding=5, groups=3)
         return functional.conv2d(value, window, padding=5, groups=3)
 
     mean_x, mean_y = smooth(x), smooth(y)
@@ -126,10 +129,11 @@ def score_pair(
     target: np.ndarray,
     lpips_fn: Callable[[np.ndarray, np.ndarray], float] | None,
     lpips_net: str,
+    ssim_device: str = "cpu",
 ) -> dict[str, float]:
     if prediction.shape != target.shape:
         raise ValueError(f"image shape mismatch: {prediction.shape} versus {target.shape}")
-    result = {"psnr": psnr(prediction, target), "ssim": native_gaussian_ssim(prediction, target)}
+    result = {"psnr": psnr(prediction, target), "ssim": native_gaussian_ssim(prediction, target, ssim_device)}
     if lpips_fn is not None:
         result[f"lpips_{lpips_net}"] = lpips_fn(prediction, target)
     return result
@@ -187,6 +191,7 @@ def evaluate_directories(
     lpips_net: str = "vgg",
     allow_partial: bool = False,
     de_facto_shape_policy: str = "strict",
+    ssim_device: str = "cpu",
 ) -> dict[str, object]:
     if de_facto_shape_policy not in DE_FACTO_SHAPE_POLICIES:
         raise ValueError(f"unknown de facto shape policy: {de_facto_shape_policy}")
@@ -212,7 +217,7 @@ def evaluate_directories(
         row: dict[str, object] = {
             "name": predictions[key].name,
             "key": key,
-            "vs_gt": score_pair(prediction, target, lpips_fn, lpips_net),
+            "vs_gt": score_pair(prediction, target, lpips_fn, lpips_net, ssim_device),
         }
         if de_facto is not None:
             de_facto_prediction, de_facto_target, adjustment = align_de_facto_pair(
@@ -224,7 +229,7 @@ def evaluate_directories(
             if adjustment is not None and adjustment["policy"] == "skip":
                 row["de_facto_fidelity_skipped"] = adjustment
             else:
-                row["vs_de_facto"] = score_pair(de_facto_prediction, de_facto_target, lpips_fn, lpips_net)
+                row["vs_de_facto"] = score_pair(de_facto_prediction, de_facto_target, lpips_fn, lpips_net, ssim_device)
                 de_facto_rows.append(row)
         rows.append(row)
     if not rows:
@@ -234,6 +239,7 @@ def evaluate_directories(
             "evaluator_revision": EVALUATOR_REVISION,
             "color_space": "raw RGB code values [0,1]; no transfer or prediction normalization",
             "ssim": "native triangle-family 11x11 sigma-1.5 Gaussian SSIM with zero padding",
+            "ssim_device": ssim_device,
             "lpips": lpips_net if lpips_fn is not None else "unavailable",
             "strict_image_pairing": not allow_partial,
             "de_facto_shape_policy": de_facto_shape_policy if de_facto is not None else None,
@@ -256,6 +262,7 @@ def main() -> int:
     parser.add_argument("--with-lpips", action="store_true")
     parser.add_argument("--lpips-net", choices=("alex", "vgg"), default="vgg")
     parser.add_argument("--lpips-device", default="cpu")
+    parser.add_argument("--ssim-device", default="cpu", help="Torch device for full precision Gaussian SSIM")
     parser.add_argument(
         "--lpips-tile", type=int, default=0,
         help="Tile edge for an explicitly non-canonical low-memory LPIPS approximation; 0 evaluates full frames.",
@@ -277,6 +284,7 @@ def main() -> int:
         lpips_net=args.lpips_net,
         allow_partial=args.allow_partial,
         de_facto_shape_policy=args.de_facto_shape_policy,
+        ssim_device=args.ssim_device,
     )
     report["protocol"].update({
         "prediction": str(args.prediction.resolve()),
