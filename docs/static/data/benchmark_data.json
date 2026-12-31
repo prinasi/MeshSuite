@@ -40,11 +40,7 @@
             "psnr": 12.7,
             "ssim": 0.311,
             "lpips": 0.594,
-            "fps": 2778,
-            "p50": 0.4,
-            "p95": 0.4,
-            "render_mem": 54,
-            "asset_size": "N/A"
+            "fps": 1323
           },
           "dedicated": null
         },
@@ -52,32 +48,24 @@
           "method": "2DTS",
           "type": "Triangle Soup",
           "non_engine": {
-            "psnr": 28.16,
-            "ssim": 0.841,
-            "lpips": 0.215,
+            "psnr": 27.25,
+            "ssim": 0.812,
+            "lpips": 0.245,
             "fps": 70,
             "train_time": 46.1,
             "peak_mem": 10069
           },
           "standard": {
-            "psnr": 12.52,
-            "ssim": 0.311,
-            "lpips": 0.661,
-            "fps": 3754,
-            "p50": 0.3,
-            "p95": 0.3,
-            "render_mem": 54,
-            "asset_size": 310
+            "psnr": 11.65,
+            "ssim": 0.299,
+            "lpips": 0.696,
+            "fps": 1609
           },
           "dedicated": {
-            "psnr": 23.28,
-            "ssim": 0.699,
-            "lpips": 0.313,
-            "fps": 545,
-            "p50": 2.1,
-            "p95": 2.2,
-            "render_mem": 1140,
-            "asset_size": 310
+            "psnr": 27.25,
+            "ssim": 0.813,
+            "lpips": 0.244,
+            "fps": 236
           }
         },
         {
@@ -92,24 +80,16 @@
             "peak_mem": 18901
           },
           "standard": {
-            "psnr": 14.77,
-            "ssim": 0.246,
-            "lpips": 0.656,
-            "fps": 2294,
-            "p50": 0.5,
-            "p95": 0.5,
-            "render_mem": 54,
-            "asset_size": 622
+            "psnr": 14.61,
+            "ssim": 0.252,
+            "lpips": 0.662,
+            "fps": 1380
           },
           "dedicated": {
-            "psnr": 22.96,
-            "ssim": 0.695,
-            "lpips": 0.301,
-            "fps": 70,
-            "p50": 3.8,
-            "p95": 4.0,
-            "render_mem": 1559,
-            "asset_size": 622
+            "psnr": 27.11,
+            "ssim": 0.812,
+            "lpips": 0.227,
+            "fps": 291
           }
         },
         {
@@ -123,16 +103,17 @@
             "train_time": 16.8,
             "peak_mem": 23484
           },
-          "standard": null,
+          "standard": {
+            "psnr": 22.2,
+            "ssim": 0.649,
+            "lpips": 0.366,
+            "fps": 1651
+          },
           "dedicated": {
-            "psnr": 23.15,
-            "ssim": 0.647,
-            "lpips": 0.331,
-            "fps": 1995,
-            "p50": 0.5,
-            "p95": 0.6,
-            "render_mem": 288,
-            "asset_size": 247
+            "psnr": 23.49,
+            "ssim": 0.679,
+            "lpips": 0.325,
+            "fps": 1661
           }
         },
         {
@@ -147,24 +128,16 @@
             "peak_mem": 23134
           },
           "standard": {
-            "psnr": 19.83,
-            "ssim": 0.491,
-            "lpips": 0.518,
-            "fps": 943,
-            "p50": 1.1,
-            "p95": 1.1,
-            "render_mem": 54,
-            "asset_size": 468
+            "psnr": 20.93,
+            "ssim": 0.572,
+            "lpips": 0.484,
+            "fps": 909
           },
           "dedicated": {
-            "psnr": 22.52,
-            "ssim": 0.589,
-            "lpips": 0.457,
-            "fps": 157,
-            "p50": 6.4,
-            "p95": 6.6,
-            "render_mem": 927,
-            "asset_size": 468
+            "psnr": 24.7,
+            "ssim": 0.729,
+            "lpips": 0.366,
+            "fps": 156
           }
         }
       ]
@@ -202,11 +175,7 @@
             "psnr": 16.1,
             "ssim": 0.525,
             "lpips": 0.515,
-            "fps": 4263,
-            "p50": 0.2,
-            "p95": 0.2,
-            "render_mem": 48,
-            "asset_size": "N/A"
+            "fps": 1464
           },
           "dedicated": null
         },
@@ -222,24 +191,16 @@
             "peak_mem": 16061
           },
           "standard": {
-            "psnr": 12.4,
+            "psnr": 11.84,
             "ssim": 0.337,
-            "lpips": 0.629,
-            "fps": 5480,
-            "p50": 0.2,
-            "p95": 0.2,
-            "render_mem": 48,
-            "asset_size": 352
+            "lpips": 0.655,
+            "fps": 1564
           },
           "dedicated": {
-            "psnr": 19.26,
-            "ssim": 0.646,
-            "lpips": 0.296,
-            "fps": 909,
-            "p50": 1.2,
-            "p95": 1.3,
-            "render_mem": 832,
-            "asset_size": 352
+            "psnr": 23.43,
+            "ssim": 0.852,
+            "lpips": 0.201,
+            "fps": 447
           }
         },
         {
@@ -254,47 +215,40 @@
             "peak_mem": 11157
           },
           "standard": {
-            "psnr": 11.08,
-            "ssim": 0.292,
-            "lpips": 0.661,
-            "fps": 3928,
-            "p50": 0.3,
-            "p95": 0.3,
-            "render_mem": 48,
-            "asset_size": 498
+            "psnr": 10.38,
+            "ssim": 0.299,
+            "lpips": 0.684,
+            "fps": 1750
           },
           "dedicated": {
-            "psnr": 19.54,
-            "ssim": 0.719,
-            "lpips": 0.258,
-            "fps": 536,
-            "p50": 1.9,
-            "p95": 1.9,
-            "render_mem": 933,
-            "asset_size": 498
+            "psnr": 23.07,
+            "ssim": 0.855,
+            "lpips": 0.172,
+            "fps": 525
           }
         },
         {
           "method": "DiffSoup",
           "type": "Neural Texture Soup",
           "non_engine": {
-            "psnr": 18.9,
-            "ssim": 0.685,
-            "lpips": 0.352,
+            "psnr": 17.45,
+            "ssim": 0.645,
+            "lpips": 0.387,
             "fps": 226,
             "train_time": 15.4,
             "peak_mem": 23890
           },
-          "standard": null,
+          "standard": {
+            "psnr": 16.85,
+            "ssim": 0.625,
+            "lpips": 0.419,
+            "fps": 1777
+          },
           "dedicated": {
-            "psnr": 17.02,
-            "ssim": 0.606,
-            "lpips": 0.402,
-            "fps": 2388,
-            "p50": 0.4,
-            "p95": 0.4,
-            "render_mem": 276,
-            "asset_size": 258
+            "psnr": 17.44,
+            "ssim": 0.646,
+            "lpips": 0.393,
+            "fps": 2114
           }
         },
         {
@@ -309,24 +263,16 @@
             "peak_mem": 21321
           },
           "standard": {
-            "psnr": 14.38,
-            "ssim": 0.506,
-            "lpips": 0.49,
-            "fps": 1528,
-            "p50": 0.7,
-            "p95": 0.7,
-            "render_mem": 48,
-            "asset_size": 390
+            "psnr": 18.35,
+            "ssim": 0.618,
+            "lpips": 0.453,
+            "fps": 1382
           },
           "dedicated": {
-            "psnr": 16.09,
-            "ssim": 0.587,
-            "lpips": 0.435,
-            "fps": 300,
-            "p50": 3.4,
-            "p95": 3.5,
-            "render_mem": 596,
-            "asset_size": 390
+            "psnr": 20.6,
+            "ssim": 0.757,
+            "lpips": 0.322,
+            "fps": 296
           }
         }
       ]
@@ -342,12 +288,6 @@
           "method": "2DTS",
           "type": "Triangle Soup",
           "non_engine": {
-            "psnr": 29.66,
-            "ssim": 0.951,
-            "lpips": 0.11,
-            "fps": 312,
-            "train_time": 21.2,
-            "peak_mem": 2470,
             "cd": 0.63
           }
         },
@@ -355,39 +295,21 @@
           "method": "Triangle-Splatting",
           "type": "Triangle Soup",
           "non_engine": {
-            "psnr": 27.78,
-            "ssim": 0.944,
-            "lpips": 0.08,
-            "fps": 165,
-            "train_time": 13.1,
-            "peak_mem": 4163,
-            "cd": 1.27
+            "cd": 1.26
           }
         },
         {
           "method": "MeshSplatting",
           "type": "Indexed Delaunay Mesh",
           "non_engine": {
-            "psnr": 27.82,
-            "ssim": 0.933,
-            "lpips": 0.106,
-            "fps": 114,
-            "train_time": 10.7,
-            "peak_mem": 7680,
-            "cd": 0.8
+            "cd": 0.81
           }
         },
         {
           "method": "DiffSoup",
           "type": "Neural Texture Soup",
           "non_engine": {
-            "psnr": 17.91,
-            "ssim": 0.76,
-            "lpips": 0.263,
-            "fps": 170,
-            "train_time": 14.5,
-            "peak_mem": 23930,
-            "cd": 3.89
+            "cd": 3.95
           }
         }
       ]
@@ -416,6 +338,18 @@
             "fps": 126,
             "train_time": 16.3,
             "peak_mem": 3172
+          },
+          "standard": {
+            "psnr": 20.95,
+            "ssim": 0.832,
+            "lpips": 0.171,
+            "fps": 1687
+          },
+          "dedicated": {
+            "psnr": 33.65,
+            "ssim": 0.97,
+            "lpips": 0.034,
+            "fps": 1203
           }
         },
         {
@@ -428,6 +362,18 @@
             "fps": 243,
             "train_time": 19.1,
             "peak_mem": 12257
+          },
+          "standard": {
+            "psnr": 15.59,
+            "ssim": 0.754,
+            "lpips": 0.248,
+            "fps": 1616
+          },
+          "dedicated": {
+            "psnr": 29.87,
+            "ssim": 0.957,
+            "lpips": 0.055,
+            "fps": 1690
           }
         },
         {
@@ -440,6 +386,18 @@
             "fps": 86,
             "train_time": 13.4,
             "peak_mem": 23386
+          },
+          "standard": {
+            "psnr": 25.69,
+            "ssim": 0.903,
+            "lpips": 0.119,
+            "fps": 1611
+          },
+          "dedicated": {
+            "psnr": 29.44,
+            "ssim": 0.946,
+            "lpips": 0.071,
+            "fps": 1793
           }
         },
         {
@@ -447,11 +405,23 @@
           "type": "Neural Texture Soup",
           "non_engine": {
             "psnr": 28.65,
-            "ssim": 0.91,
+            "ssim": 0.94,
             "lpips": 0.076,
             "fps": 371,
             "train_time": 12.2,
             "peak_mem": 16334
+          },
+          "standard": {
+            "psnr": 27.01,
+            "ssim": 0.924,
+            "lpips": 0.092,
+            "fps": 1686
+          },
+          "dedicated": {
+            "psnr": 29.05,
+            "ssim": 0.944,
+            "lpips": 0.073,
+            "fps": 2153
           }
         }
       ]
@@ -466,9 +436,9 @@
       "bnd_edges_pct": 45.4,
       "nm_edges_pct": 17.8,
       "nm_verts_pct": 65.2,
-      "lcc_faces_pct": 69.9,
-      "lcc_area_pct": 68.9,
-      "components_k": 712.9
+      "lcc_faces_pct": 50.3,
+      "lcc_area_pct": 17.4,
+      "components_k": 286.6
     },
     {
       "dataset": "Tanks and Temples",
@@ -478,9 +448,9 @@
       "bnd_edges_pct": 46.1,
       "nm_edges_pct": 18.2,
       "nm_verts_pct": 66.5,
-      "lcc_faces_pct": 69.9,
-      "lcc_area_pct": 66.6,
-      "components_k": 442.8
+      "lcc_faces_pct": 66.8,
+      "lcc_area_pct": 17.6,
+      "components_k": 171.7
     },
     {
       "dataset": "DTU",
@@ -490,21 +460,26 @@
       "bnd_edges_pct": 41.2,
       "nm_edges_pct": 22.2,
       "nm_verts_pct": 72.7,
-      "lcc_faces_pct": 76.9,
-      "lcc_area_pct": 77.5,
-      "components_k": 43.3
+      "lcc_faces_pct": 85.0,
+      "lcc_area_pct": 80.6,
+      "components_k": 15.6
     },
     {
       "dataset": "NeRF-Synthetic",
       "category": "Object-centric",
       "vf_ratio": 0.339,
-      "valence": 8.59,
+      "valence": 8.63,
       "bnd_edges_pct": 37.2,
       "nm_edges_pct": 28.4,
       "nm_verts_pct": 87.3,
-      "lcc_faces_pct": 80.4,
-      "lcc_area_pct": 80.4,
-      "components_k": 65.8
+      "lcc_faces_pct": 67.4,
+      "lcc_area_pct": 71.3,
+      "components_k": 11.3
     }
-  ]
+  ],
+  "settings": {
+    "non_engine": "De Facto Renderer",
+    "standard": "Standard Engine Deployment (Unity)",
+    "dedicated": "Custom Engine Deployment (Unity)"
+  }
 }
